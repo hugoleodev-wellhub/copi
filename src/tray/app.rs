@@ -3,12 +3,14 @@
 //! only performs I/O and updates widgets.
 
 use crate::status::{
-    circle_icon_rgba, derive_status, parse_launchctl_print, skip_partial_first_line, tail_offset,
-    truncate, AgentState, LogFollower, RestartTracker, Status,
+    circle_icon_rgba, derive_status, last_connection_event, parse_launchctl_print, plan_read,
+    skip_partial_first_line, truncate, AgentState, FilePos, LogFollower, ReadPlan, RestartTracker,
+    Status,
 };
 use crate::Config;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -28,6 +30,9 @@ const LINE_WIDTH: usize = 80;
 /// On the first read (and after a large jump) only this much of the log tail
 /// is scanned. Later polls read only the bytes appended since the last poll.
 const SEED_BYTES: u64 = 512 * 1024;
+/// When the seeded tail has no connection event, scan back at most this much
+/// of the log for one (clipboard-error spam can fill the tail for hours).
+const BACKSCAN_CAP: u64 = 16 * 1024 * 1024;
 /// Action errors stay visible in the status item for this long.
 const ERROR_TTL: Duration = Duration::from_secs(30);
 const ICON_SIZE: u32 = 32;
@@ -110,10 +115,11 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     ))
 }
 
-/// Follows the copi log incrementally so spam never hides earlier events.
+/// Follows the copi log incrementally. Offset and rotation decisions live in
+/// [`plan_read`]; this only performs the reads.
 struct LogReader {
     path: PathBuf,
-    offset: Option<u64>,
+    pos: Option<FilePos>,
     follower: LogFollower,
 }
 
@@ -121,7 +127,7 @@ impl LogReader {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            offset: None,
+            pos: None,
             follower: LogFollower::new(RECENT_LINES),
         }
     }
@@ -133,43 +139,65 @@ impl LogReader {
             Ok(f) => f,
             Err(e) => {
                 self.follower.reset();
-                self.offset = None;
+                self.pos = None;
                 return Some(format!("cannot read {}: {e}", self.path.display()));
             }
         };
-        let len = match file.metadata() {
-            Ok(m) => m.len(),
+        let (len, inode) = match file.metadata() {
+            Ok(m) => (m.len(), m.ino()),
             Err(e) => return Some(format!("cannot stat log: {e}")),
         };
 
-        // Truncated/rotated, or first read, or too far behind: rescan the tail.
-        let start = match self.offset {
-            Some(off) if off <= len && len - off <= SEED_BYTES => off,
-            Some(off) if off <= len => tail_offset(len, SEED_BYTES),
-            _ => {
+        let (from, seed_floor) = match plan_read(self.pos, len, inode, SEED_BYTES) {
+            ReadPlan::Continue { from } => (from, None),
+            ReadPlan::Seed { from, floor } => {
+                self.follower.clear_pending();
+                (from, Some(floor))
+            }
+            ReadPlan::ResetAndSeed { from } => {
                 self.follower.reset();
-                tail_offset(len, SEED_BYTES)
+                (from, Some(0))
             }
         };
-        let mid_line = self.offset != Some(start) && start > 0;
 
-        if start < len {
-            let mut buf = Vec::with_capacity((len - start) as usize);
+        let mut buf = Vec::new();
+        if from < len {
             if let Err(e) = file
-                .seek(SeekFrom::Start(start))
-                .and_then(|_| file.take(len - start).read_to_end(&mut buf))
+                .seek(SeekFrom::Start(from))
+                .and_then(|_| file.by_ref().take(len - from).read_to_end(&mut buf))
             {
                 return Some(format!("cannot read log: {e}"));
             }
-            let text = String::from_utf8_lossy(&buf);
-            let text = if mid_line {
-                skip_partial_first_line(&text)
-            } else {
-                &text
-            };
-            self.follower.ingest(text);
         }
-        self.offset = Some(len);
+
+        match seed_floor {
+            None => self.follower.ingest(&buf),
+            Some(floor) => {
+                let body = if from > 0 {
+                    skip_partial_first_line(&buf)
+                } else {
+                    &buf[..]
+                };
+                // First byte of the first complete line we ingest.
+                let boundary = from + (buf.len() - body.len()) as u64;
+                let events = self.follower.connection_events();
+                self.follower.ingest(body);
+                if self.follower.connection_events() == events && boundary > floor {
+                    match last_connection_event(
+                        &mut file,
+                        boundary,
+                        floor,
+                        SEED_BYTES,
+                        BACKSCAN_CAP,
+                    ) {
+                        Ok(Some(found)) => self.follower.set_connection(found),
+                        Ok(None) => {}
+                        Err(e) => return Some(format!("cannot scan log: {e}")),
+                    }
+                }
+            }
+        }
+        self.pos = Some(FilePos { offset: len, inode });
         None
     }
 }
@@ -461,4 +489,94 @@ pub fn run_app(config: Config) -> Result<(), String> {
             _ => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::Connection;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    fn temp_log(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("copi-tray-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn spam_bytes(min: u64) -> String {
+        let line = "Error reading clipboard: Failed to get clipboard content: x\n";
+        line.repeat((min as usize / line.len()) + 1)
+    }
+
+    #[test]
+    fn seed_finds_connected_line_older_than_the_tail() {
+        let path = temp_log("seed.log");
+        append(&path, "Connected to server at a:1\n");
+        append(&path, &spam_bytes(SEED_BYTES * 2));
+        let mut r = LogReader::new(path.clone());
+        assert_eq!(r.poll(), None);
+        assert_eq!(
+            r.follower.connection(),
+            &Connection::Connected { addr: "a:1".into() }
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rotation_resets_even_when_new_file_is_longer() {
+        let path = temp_log("rotate.log");
+        append(&path, "Connected to server at a:1\n");
+        let mut r = LogReader::new(path.clone());
+        r.poll();
+        assert!(matches!(
+            r.follower.connection(),
+            Connection::Connected { .. }
+        ));
+
+        let rotated = path.with_extension("log.0");
+        fs::rename(&path, &rotated).unwrap();
+        append(&path, "Starting clipboard sync client...\n");
+        append(&path, "Received clipboard from server: x\n");
+        assert_eq!(r.poll(), None);
+        assert_eq!(r.follower.connection(), &Connection::Unknown);
+        assert_eq!(
+            r.follower.recent_lines(80),
+            vec![
+                "Starting clipboard sync client...".to_string(),
+                "Received clipboard from server: x".into()
+            ]
+        );
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(rotated);
+    }
+
+    #[test]
+    fn big_jump_drops_partial_line_and_scans_skipped_range() {
+        let path = temp_log("jump.log");
+        append(&path, "Connected to ser");
+        let mut r = LogReader::new(path.clone());
+        r.poll();
+        append(&path, "ver at a:1\nServer closed connection\n");
+        append(&path, &spam_bytes(SEED_BYTES * 2));
+        r.poll();
+        assert!(
+            matches!(r.follower.connection(), Connection::Disconnected { .. }),
+            "{:?}",
+            r.follower.connection()
+        );
+        assert!(r.follower.recent_lines(80).is_empty());
+        let _ = fs::remove_file(path);
+    }
 }

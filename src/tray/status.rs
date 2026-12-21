@@ -5,6 +5,7 @@
 //! is fully unit-tested on every platform.
 
 use std::collections::VecDeque;
+use std::io::{self, Read, Seek, SeekFrom};
 
 /// Log line emitted by copi every poll while the clipboard holds an
 /// unsupported format. It floods the log, so it is never shown.
@@ -99,13 +100,19 @@ pub fn connection_event(line: &str) -> Option<Connection> {
 /// Incremental follower of the copi log.
 ///
 /// Feed it chunks of the file as they are appended (`ingest`). It keeps the
-/// last connection event and a small window of meaningful lines, so a burst of
-/// clipboard-error spam never pushes useful information out of view.
+/// last connection event and a small window of meaningful lines. Spam lines
+/// are dropped before they reach the window, so once followed they never
+/// evict meaningful lines; what the window holds right after a seed still
+/// depends on how much of the tail the caller read.
 #[derive(Debug)]
 pub struct LogFollower {
     max_lines: usize,
-    pending: String,
+    /// Bytes after the last `\n` seen, kept raw so a multi-byte UTF-8
+    /// character split across two reads is decoded whole.
+    pending: Vec<u8>,
     connection: Connection,
+    /// Number of connection events ingested so far.
+    events: u64,
     recent: VecDeque<(String, usize)>,
 }
 
@@ -113,8 +120,9 @@ impl LogFollower {
     pub fn new(max_lines: usize) -> Self {
         Self {
             max_lines,
-            pending: String::new(),
+            pending: Vec::new(),
             connection: Connection::Unknown,
+            events: 0,
             recent: VecDeque::new(),
         }
     }
@@ -126,15 +134,21 @@ impl LogFollower {
         self.recent.clear();
     }
 
-    /// Process newly appended text. A trailing line without `\n` is buffered
+    /// Drop a buffered partial line (the reader skipped ahead in the file, so
+    /// its continuation will never arrive).
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Process newly appended bytes. A trailing line without `\n` is buffered
     /// until the rest of it arrives.
-    pub fn ingest(&mut self, chunk: &str) {
-        self.pending.push_str(chunk);
-        let Some(last_nl) = self.pending.rfind('\n') else {
+    pub fn ingest<B: AsRef<[u8]>>(&mut self, chunk: B) {
+        self.pending.extend_from_slice(chunk.as_ref());
+        let Some(last_nl) = self.pending.iter().rposition(|&b| b == b'\n') else {
             return;
         };
-        let complete: String = self.pending.drain(..=last_nl).collect();
-        for line in complete.lines() {
+        let complete: Vec<u8> = self.pending.drain(..=last_nl).collect();
+        for line in String::from_utf8_lossy(&complete).lines() {
             self.ingest_line(line);
         }
     }
@@ -146,6 +160,7 @@ impl LogFollower {
         }
         if let Some(event) = connection_event(line) {
             self.connection = event;
+            self.events += 1;
         }
         match self.recent.back_mut() {
             Some((last, count)) if last == line => *count += 1,
@@ -162,6 +177,18 @@ impl LogFollower {
     /// (e.g. the copi process was replaced).
     pub fn reset_connection(&mut self) {
         self.connection = Connection::Unknown;
+    }
+
+    /// Set the connection state found outside the followed range (see
+    /// [`last_connection_event`]).
+    pub fn set_connection(&mut self, connection: Connection) {
+        self.connection = connection;
+    }
+
+    /// Count of connection events ingested; compare before/after an
+    /// `ingest` to know whether a chunk contained one.
+    pub fn connection_events(&self) -> u64 {
+        self.events
     }
 
     pub fn connection(&self) -> &Connection {
@@ -203,11 +230,91 @@ pub fn tail_offset(len: u64, max: u64) -> u64 {
 
 /// Drop the first (probably partial) line of a chunk that was read from the
 /// middle of a file.
-pub fn skip_partial_first_line(chunk: &str) -> &str {
-    match chunk.find('\n') {
+pub fn skip_partial_first_line(chunk: &[u8]) -> &[u8] {
+    match chunk.iter().position(|&b| b == b'\n') {
         Some(i) => &chunk[i + 1..],
-        None => "",
+        None => &[],
     }
+}
+
+/// Where the log reader stopped last time, and which file that was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilePos {
+    pub offset: u64,
+    /// File identity (inode); a new one means the log was rotated/replaced.
+    pub inode: u64,
+}
+
+/// What the log reader should do on this poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPlan {
+    /// Read `from..len` and ingest it as-is: plain appended data.
+    Continue { from: u64 },
+    /// Read the tail from `from` (mid-line, skip the partial first line) and
+    /// keep the follower's state. Bytes between `floor` and `from` were not
+    /// read: scan them backward if the tail has no connection event.
+    Seed { from: u64, floor: u64 },
+    /// The file is a different one or shrank: forget everything, then seed
+    /// from `from`, scanning back to the start of the file if needed.
+    ResetAndSeed { from: u64 },
+}
+
+/// Decide how to read the log given where the last poll stopped (`prev`), the
+/// current file length and inode, and how much tail to read when seeding.
+pub fn plan_read(prev: Option<FilePos>, len: u64, inode: u64, seed: u64) -> ReadPlan {
+    let from = tail_offset(len, seed);
+    match prev {
+        None => ReadPlan::Seed { from, floor: 0 },
+        Some(p) if p.inode != inode || len < p.offset => ReadPlan::ResetAndSeed { from },
+        Some(p) if len - p.offset > seed => ReadPlan::Seed {
+            from,
+            floor: p.offset,
+        },
+        Some(p) => ReadPlan::Continue { from: p.offset },
+    }
+}
+
+/// Find the last connection event in `floor..end` of `r`, reading backward in
+/// `step`-byte chunks and at most `cap` bytes in total.
+///
+/// `end` must sit on a line boundary (just after a `\n`, or at the end of
+/// the data). A line cut by `floor` or by the cap is not considered.
+pub fn last_connection_event<R: Read + Seek>(
+    r: &mut R,
+    end: u64,
+    floor: u64,
+    step: u64,
+    cap: u64,
+) -> io::Result<Option<Connection>> {
+    let limit = floor.max(end.saturating_sub(cap));
+    let step = step.max(1);
+    let mut pos = end;
+    // Start of the earliest line seen so far, still waiting for its head.
+    let mut carry: Vec<u8> = Vec::new();
+    while pos > limit {
+        let start = pos.saturating_sub(step).max(limit);
+        let mut buf = vec![0; (pos - start) as usize];
+        r.seek(SeekFrom::Start(start))?;
+        r.read_exact(&mut buf)?;
+        buf.extend_from_slice(&carry);
+        // Unless we reached the true start of the file, the bytes before the
+        // first `\n` may be the tail of a longer line: keep them for later.
+        let (head, complete) = if start == 0 {
+            (Vec::new(), &buf[..])
+        } else {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(i) => (buf[..i].to_vec(), &buf[i + 1..]),
+                None => (buf.clone(), &buf[..0]),
+            }
+        };
+        let text = String::from_utf8_lossy(complete);
+        if let Some(event) = text.lines().rev().find_map(connection_event) {
+            return Ok(Some(event));
+        }
+        carry = head;
+        pos = start;
+    }
+    Ok(None)
 }
 
 /// Detects that the copi process behind the LaunchAgent was replaced
@@ -570,7 +677,7 @@ Error reading clipboard: Failed to get clipboard content: The clipboard contents
     fn follower_caps_window_and_resets() {
         let mut f = LogFollower::new(3);
         for i in 0..10 {
-            f.ingest(&format!("line {i}\n"));
+            f.ingest(format!("line {i}\n"));
         }
         assert_eq!(f.recent_lines(80), vec!["line 7", "line 8", "line 9"]);
         f.reset();
@@ -589,8 +696,169 @@ Error reading clipboard: Failed to get clipboard content: The clipboard contents
     fn tail_helpers() {
         assert_eq!(tail_offset(100, 64), 36);
         assert_eq!(tail_offset(10, 64), 0);
-        assert_eq!(skip_partial_first_line("tial\nfull line\n"), "full line\n");
-        assert_eq!(skip_partial_first_line("no newline"), "");
+        assert_eq!(
+            skip_partial_first_line(b"tial\nfull line\n"),
+            b"full line\n"
+        );
+        assert_eq!(skip_partial_first_line(b"no newline"), b"");
+    }
+
+    fn pos(offset: u64, inode: u64) -> Option<FilePos> {
+        Some(FilePos { offset, inode })
+    }
+
+    #[test]
+    fn plan_first_read_seeds_from_tail() {
+        assert_eq!(
+            plan_read(None, 100, 7, 64),
+            ReadPlan::Seed { from: 36, floor: 0 }
+        );
+        assert_eq!(
+            plan_read(None, 10, 7, 64),
+            ReadPlan::Seed { from: 0, floor: 0 }
+        );
+    }
+
+    #[test]
+    fn plan_normal_append_continues() {
+        assert_eq!(
+            plan_read(pos(100, 7), 150, 7, 64),
+            ReadPlan::Continue { from: 100 }
+        );
+        assert_eq!(
+            plan_read(pos(100, 7), 100, 7, 64),
+            ReadPlan::Continue { from: 100 }
+        );
+    }
+
+    #[test]
+    fn plan_truncation_resets() {
+        assert_eq!(
+            plan_read(pos(100, 7), 40, 7, 64),
+            ReadPlan::ResetAndSeed { from: 0 }
+        );
+    }
+
+    #[test]
+    fn plan_regrow_after_rotation_resets_via_inode() {
+        // Rotated to a new file that already grew past the old offset.
+        assert_eq!(
+            plan_read(pos(100, 7), 500, 8, 64),
+            ReadPlan::ResetAndSeed { from: 436 }
+        );
+        assert_eq!(
+            plan_read(pos(100, 7), 120, 8, 64),
+            ReadPlan::ResetAndSeed { from: 56 }
+        );
+    }
+
+    #[test]
+    fn plan_big_jump_seeds_and_scans_back_to_old_offset() {
+        assert_eq!(
+            plan_read(pos(100, 7), 1000, 7, 64),
+            ReadPlan::Seed {
+                from: 936,
+                floor: 100
+            }
+        );
+    }
+
+    #[test]
+    fn follower_decodes_utf8_split_across_chunks() {
+        let mut f = LogFollower::new(15);
+        let line = "Received clipboard from server: café ✓\n".as_bytes();
+        let split = line.iter().position(|&b| b == 0xE2).unwrap() + 1; // inside ✓
+        f.ingest(&line[..split]);
+        assert!(f.recent_lines(80).is_empty());
+        f.ingest(&line[split..]);
+        assert_eq!(
+            f.recent_lines(80),
+            vec!["Received clipboard from server: café ✓".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_pending_drops_the_partial_line() {
+        let mut f = LogFollower::new(15);
+        f.ingest("Connected to ser");
+        f.clear_pending();
+        f.ingest("Received clipboard from server: x\n");
+        assert_eq!(
+            f.recent_lines(80),
+            vec!["Received clipboard from server: x".to_string()]
+        );
+        assert_eq!(f.connection(), &Connection::Unknown);
+    }
+
+    #[test]
+    fn follower_counts_connection_events() {
+        let mut f = LogFollower::new(15);
+        f.ingest("Error reading clipboard: x\n");
+        assert_eq!(f.connection_events(), 0);
+        f.ingest("Connected to server at a:1\nServer closed connection\n");
+        assert_eq!(f.connection_events(), 2);
+    }
+
+    fn spam(n: usize) -> String {
+        "Error reading clipboard: Failed to get clipboard content: x\n".repeat(n)
+    }
+
+    #[test]
+    fn backward_scan_finds_connected_far_behind_spam() {
+        let data = format!(
+            "Starting clipboard sync client...\nConnected to server at 10.0.0.2:9527\n{}",
+            spam(200)
+        );
+        let end = data.len() as u64;
+        // Small steps so the Connected line straddles chunk boundaries.
+        for step in [7, 16, 61, 4096] {
+            let mut r = io::Cursor::new(data.as_bytes());
+            assert_eq!(
+                last_connection_event(&mut r, end, 0, step, u64::MAX).unwrap(),
+                Some(Connection::Connected {
+                    addr: "10.0.0.2:9527".into()
+                }),
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn backward_scan_returns_latest_event_including_restart() {
+        let data = format!(
+            "Connected to server at a:1\n{}Starting clipboard sync client...\n{}",
+            spam(10),
+            spam(10)
+        );
+        let mut r = io::Cursor::new(data.as_bytes());
+        assert_eq!(
+            last_connection_event(&mut r, data.len() as u64, 0, 32, u64::MAX).unwrap(),
+            Some(Connection::Unknown)
+        );
+    }
+
+    #[test]
+    fn backward_scan_respects_floor_and_cap() {
+        let head = "Connected to server at a:1\n";
+        let data = format!("{head}{}", spam(100));
+        let end = data.len() as u64;
+        let mut r = io::Cursor::new(data.as_bytes());
+        // Floor after the Connected line: not found.
+        assert_eq!(
+            last_connection_event(&mut r, end, head.len() as u64, 64, u64::MAX).unwrap(),
+            None
+        );
+        // Cap too small to reach it: not found.
+        assert_eq!(
+            last_connection_event(&mut r, end, 0, 64, end - 5).unwrap(),
+            None
+        );
+        // Cap just large enough: found.
+        assert!(last_connection_event(&mut r, end, 0, 64, end)
+            .unwrap()
+            .is_some());
+        // Nothing to scan.
+        assert_eq!(last_connection_event(&mut r, 0, 0, 64, end).unwrap(), None);
     }
 
     #[test]
