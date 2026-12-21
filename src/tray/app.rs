@@ -4,7 +4,7 @@
 
 use crate::status::{
     circle_icon_rgba, derive_status, parse_launchctl_print, skip_partial_first_line, tail_offset,
-    truncate, AgentState, LogFollower, Status,
+    truncate, AgentState, LogFollower, RestartTracker, Status,
 };
 use crate::Config;
 use std::fs::File;
@@ -185,8 +185,14 @@ fn spawn_poller(
 ) {
     thread::spawn(move || {
         let mut reader = LogReader::new(log);
+        let mut restarts = RestartTracker::default();
         loop {
             let agent = launchd.query();
+            // A new copi process makes any logged connection stale. Reset
+            // before reading the log so the new process's lines win.
+            if restarts.observe(&agent) {
+                reader.follower.reset_connection();
+            }
             let log_note = reader.poll();
             let snapshot = Snapshot {
                 status: derive_status(&agent, reader.follower.connection()),

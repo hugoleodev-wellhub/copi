@@ -17,6 +17,9 @@ const DISCONNECT_MARKERS: [&str; 4] = [
     "Connection closed, reconnecting",
     "Error reading from server:",
 ];
+/// Lines a freshly started copi client prints before its first connect
+/// attempt. They mark a new process, so any earlier "Connected" is stale.
+const STARTUP_MARKERS: [&str; 2] = ["Starting clipboard sync client", "Connecting to server: "];
 
 /// State of the LaunchAgent as reported by `launchctl print`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,8 +75,14 @@ pub enum Connection {
 }
 
 /// Classify a single log line as a connection event, if it is one.
+///
+/// Startup lines of a new copi process map to [`Connection::Unknown`]: the
+/// previous process's connection no longer says anything about this one.
 pub fn connection_event(line: &str) -> Option<Connection> {
     let line = line.trim();
+    if STARTUP_MARKERS.iter().any(|m| line.starts_with(m)) {
+        return Some(Connection::Unknown);
+    }
     if let Some(addr) = line.strip_prefix(CONNECTED_PREFIX) {
         return Some(Connection::Connected {
             addr: addr.trim().to_string(),
@@ -149,6 +158,12 @@ impl LogFollower {
         }
     }
 
+    /// Forget only the connection state, keeping the recent-lines window
+    /// (e.g. the copi process was replaced).
+    pub fn reset_connection(&mut self) {
+        self.connection = Connection::Unknown;
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
@@ -192,6 +207,42 @@ pub fn skip_partial_first_line(chunk: &str) -> &str {
     match chunk.find('\n') {
         Some(i) => &chunk[i + 1..],
         None => "",
+    }
+}
+
+/// Detects that the copi process behind the LaunchAgent was replaced
+/// (restart, crash respawn), so a connection seen in the log belongs to a
+/// process that no longer exists.
+///
+/// A restart always yields a new PID, so the PID is the signal. A poll where
+/// the agent is not running does not reset by itself: `launchctl print` can
+/// fail transiently while the same process keeps running, and a false reset
+/// would stick until the next connection event, which a stable connection
+/// never logs. Whatever is not running is shown as stopped anyway.
+#[derive(Debug, Default)]
+pub struct RestartTracker {
+    last_pid: Option<u32>,
+    was_running: Option<bool>,
+}
+
+impl RestartTracker {
+    /// Record the latest agent state. Returns `true` when the process changed
+    /// since the previous observation and the connection state must be reset.
+    pub fn observe(&mut self, agent: &AgentState) -> bool {
+        let AgentState::Running { pid } = agent else {
+            self.was_running = Some(false);
+            return false;
+        };
+        let restarted = match (self.last_pid, *pid) {
+            (Some(prev), Some(cur)) => prev != cur,
+            // No PID to compare: only a stopped -> running transition counts.
+            _ => self.was_running == Some(false),
+        };
+        self.was_running = Some(true);
+        if pid.is_some() {
+            self.last_pid = *pid;
+        }
+        restarted
     }
 }
 
@@ -413,6 +464,62 @@ Error reading clipboard: Failed to get clipboard content: The clipboard contents
             );
         }
         assert_eq!(connection_event("Received clipboard from server: x"), None);
+        assert_eq!(
+            connection_event("Starting clipboard sync client..."),
+            Some(Connection::Unknown)
+        );
+        assert_eq!(
+            connection_event("Connecting to server: 10.0.0.2:9527"),
+            Some(Connection::Unknown)
+        );
+    }
+
+    #[test]
+    fn restart_lines_clear_a_stale_connection() {
+        let mut f = LogFollower::new(15);
+        f.ingest(
+            "Connected to server at a:1\nStarting clipboard sync client...\nConnecting to server: a:1\n",
+        );
+        assert_eq!(f.connection(), &Connection::Unknown);
+        let s = derive_status(&AgentState::Running { pid: Some(42) }, f.connection());
+        assert_eq!(s.health, Health::Starting);
+        assert_eq!(s.label(), "● Running — PID 42");
+        assert_eq!(s.color(), [0xFF, 0xCC, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn reset_connection_keeps_recent_lines() {
+        let mut f = LogFollower::new(15);
+        f.ingest("Connected to server at a:1\nReceived clipboard from server: x\n");
+        f.reset_connection();
+        assert_eq!(f.connection(), &Connection::Unknown);
+        assert_eq!(f.recent_lines(80).len(), 2);
+    }
+
+    #[test]
+    fn restart_tracker_flags_pid_changes_only() {
+        let running = |pid| AgentState::Running { pid: Some(pid) };
+        let stopped = AgentState::Stopped { last_exit: None };
+        let mut t = RestartTracker::default();
+        assert!(!t.observe(&running(10)), "first observation keeps the seed");
+        assert!(!t.observe(&running(10)));
+        assert!(t.observe(&running(11)), "kickstart -k / crash respawn");
+        assert!(!t.observe(&running(11)));
+        // Transient launchctl failure, same process afterwards: no reset.
+        assert!(!t.observe(&AgentState::NotLoaded));
+        assert!(!t.observe(&running(11)));
+        // Stopped, then started again with a new PID.
+        assert!(!t.observe(&stopped));
+        assert!(t.observe(&running(12)));
+        // Missing PID after a stop still counts as a restart.
+        let mut t = RestartTracker::default();
+        assert!(!t.observe(&stopped));
+        assert!(t.observe(&AgentState::Running { pid: None }));
+        assert!(!t.observe(&AgentState::Running { pid: None }));
+        assert!(
+            !t.observe(&running(5)),
+            "PID becoming known is not a restart"
+        );
     }
 
     #[test]
