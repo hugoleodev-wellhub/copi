@@ -148,6 +148,60 @@ The client automatically monitors local clipboard changes (including text and im
 - ✅ Images (PNG, JPEG, and other formats, internally converted to PNG)
 - ⏳ Future support may include: files, rich text, etc.
 
+### Tray App (macOS)
+
+`copi-tray` is an optional menu bar app for when `copi client` runs as a launchd
+LaunchAgent. It does not sync anything itself: it watches the agent and the log.
+
+- Status item and icon colour: green = connected, yellow = running but
+  disconnected/reconnecting (or no connection event in the log yet), red = stopped,
+  gray = agent not loaded. Hover the icon for the server address or last error.
+- **Restart copi** runs `launchctl kickstart -k gui/<uid>/<label>`; **Start copi**
+  runs `launchctl kickstart` (or `launchctl bootstrap` with the plist when the agent
+  is not loaded).
+- **Recent logs** lists the last 15 meaningful log lines (the repeated
+  `Error reading clipboard` lines are hidden, duplicates are collapsed as `(xN)`);
+  **Open logs in Console** opens the full log.
+
+Install (it lives behind the `tray` cargo feature, so the `copi` binary and Linux
+builds are unaffected):
+
+```bash
+cargo install --path . --features tray --bin copi-tray
+copi-tray            # icon appears in the menu bar
+```
+
+Options:
+
+| Flag | Default |
+|------|---------|
+| `--label` | `com.copi.client` |
+| `--log` | `$HOME/Library/Logs/copi.log` |
+| `--plist` | `$HOME/Library/LaunchAgents/<label>.plist` |
+| `--interval-secs` | `3` |
+
+To start it at login, save this as `~/Library/LaunchAgents/com.copi.tray.plist`
+(adjust the binary path) and run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.copi.tray.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.copi.tray</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOUR_USER/.cargo/bin/copi-tray</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+```
+
 ## How It Works
 
 1. **Server Side**:
@@ -170,10 +224,14 @@ The client automatically monitors local clipboard changes (including text and im
 ```
 src/
 ├── main.rs                 # Main program entry and CLI handling
-└── modules/
-    ├── mod.rs             # Module declarations
-    ├── clipboard.rs       # Clipboard monitoring module
-    └── sync.rs            # Network synchronization module
+├── modules/
+│   ├── mod.rs             # Module declarations
+│   ├── clipboard.rs       # Clipboard monitoring module
+│   └── sync.rs            # Network synchronization module
+└── tray/                   # copi-tray (macOS menu bar app, `tray` feature)
+    ├── main.rs            # CLI flags and entry point
+    ├── status.rs          # launchctl/log parsing and status logic (unit-tested)
+    └── app.rs             # Tray icon, menu and launchctl actions
 ```
 
 ## Dependencies
@@ -186,6 +244,7 @@ src/
 - `sha2` - SHA-256 hash computation
 - `base64` - Image data encoding
 - `image` - Image processing and format conversion
+- `tray-icon` / `tao` - Menu bar icon and event loop for `copi-tray` (macOS, optional `tray` feature)
 
 ## Security Considerations
 
