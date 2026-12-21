@@ -17,3 +17,18 @@ clap = { version = "4.5", features = ["derive"] }
 sha2 = "0.10"
 base64 = "0.22"
 image = "0.25"
+
+[[bin]]
+name = "copi-tray"
+path = "src/tray/main.rs"
+required-features = ["tray"]
+
+[features]
+default = []
+# macOS menu bar app (copi-tray). The GUI deps are macOS-only, so enabling this
+# feature on Linux (e.g. `cargo check --all-features` in CI) pulls in nothing extra.
+tray = ["dep:tray-icon", "dep:tao"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "0.28", optional = true }
+tao = { version = "0.38", optional = true }
