@@ -3,8 +3,14 @@ mod modules;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use modules::clipboard::ClipboardMonitor;
+use modules::reconnect::{
+    format_remaining, Action, ReconnectDeadline, RECONNECT_TIMEOUT, RETRY_INTERVAL,
+};
 use modules::sync::{ClipboardContent, ClipboardMessage, SyncClient, SyncServer};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc};
 
 #[derive(Parser)]
@@ -214,7 +220,18 @@ async fn run_client(server_addr: SocketAddr, _listen_addr: SocketAddr) -> Result
 
     // Task to maintain connection with server (bidirectional)
     let to_server_for_connection = to_server_tx.clone();
+    // Set by the connection task right before it returns for good, so the
+    // clipboard task stops trying to send (nobody is listening anymore).
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let gave_up_for_connection = gave_up.clone();
+    // `SyncClient::connect_bidirectional` returns `Err` only when the TCP
+    // connect itself fails; once connected it always ends with `Ok(())` (also
+    // when the connection later breaks on a read/write error, which is only
+    // logged). So `Ok` means "a connection was established", and ends the
+    // current failure streak; `Err` is a failed attempt.
     let connection_handle = tokio::spawn(async move {
+        // The clock starts now, so the initial connect attempt is covered too.
+        let mut deadline = ReconnectDeadline::new(RECONNECT_TIMEOUT, Instant::now());
         loop {
             let to_server_rx = to_server_for_connection.subscribe();
             match client
@@ -222,19 +239,53 @@ async fn run_client(server_addr: SocketAddr, _listen_addr: SocketAddr) -> Result
                 .await
             {
                 Ok(_) => {
+                    // Failures are counted from the moment the connection ended.
+                    deadline.on_success(Instant::now());
                     println!("Connection closed, reconnecting...");
+                    tokio::time::sleep(RETRY_INTERVAL).await;
                 }
                 Err(e) => {
-                    eprintln!("Connection error: {}, retrying in 5s...", e);
+                    let now = Instant::now();
+                    match deadline.on_failure(now) {
+                        Action::GiveUp => {
+                            eprintln!("Connection error: {}", e);
+                            println!(
+                                "Giving up: unable to reach the server for {}s. Restart copi to try again.",
+                                RECONNECT_TIMEOUT.as_secs()
+                            );
+                            // Tell the clipboard task before returning: this
+                            // task drops its broadcast receiver, so further
+                            // sends would only fail.
+                            gave_up_for_connection.store(true, Ordering::Release);
+                            // Return normally instead of Err/exit: an Err would
+                            // make `try_join!` below tear down the clipboard
+                            // task and end the process, which launchd KeepAlive
+                            // would immediately restart, defeating the give-up.
+                            // With `()` the process stays alive (the clipboard
+                            // task keeps running) and just stops connecting.
+                            return;
+                        }
+                        Action::Retry { remaining, delay } => {
+                            eprintln!(
+                                "Connection error: {}, retrying in {}s ({} left)...",
+                                e,
+                                // Normally 5s; shorter only for the last wait
+                                // before the deadline. Rounded up.
+                                delay.as_secs() + u64::from(delay.subsec_nanos() > 0),
+                                format_remaining(remaining)
+                            );
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
                 }
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
         }
     });
 
     // Unified clipboard management task
     // This task handles both monitoring local changes and receiving from server
     let client_id_for_clipboard = client_id.clone();
+    let mut warned_gave_up = false;
     let clipboard_handle = tokio::spawn(async move {
         let mut clipboard = match ClipboardMonitor::new() {
             Ok(c) => c,
@@ -265,7 +316,14 @@ async fn run_client(server_addr: SocketAddr, _listen_addr: SocketAddr) -> Result
             tokio::select! {
                 // Check local clipboard changes
                 Some(_) = local_rx.recv() => {
-                    if let Ok(Some(content)) = clipboard.get_clipboard_content() {
+                    if gave_up.load(Ordering::Acquire) {
+                        // The connection task is gone for good: sending would
+                        // only fail, once per clipboard change.
+                        if !warned_gave_up {
+                            warned_gave_up = true;
+                            println!("Not syncing: client gave up reconnecting; restart copi to resume.");
+                        }
+                    } else if let Ok(Some(content)) = clipboard.get_clipboard_content() {
                         match &content {
                             ClipboardContent::Text(text) => {
                                 println!(

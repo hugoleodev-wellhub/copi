@@ -1,10 +1,29 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
+
+/// Upper bound for one TCP connect attempt. Without it an unanswered SYN
+/// (e.g. an offline Tailscale peer) blocks for the OS default (~75s on macOS),
+/// which would let the reconnect deadline fire well after it was reached.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Await a connect future for at most `limit`, turning a timeout into an error
+/// (`connect timed out after 10s`) and passing the connect's own error through.
+async fn with_connect_timeout<T>(
+    limit: Duration,
+    connect: impl Future<Output = std::io::Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, connect).await {
+        Ok(result) => Ok(result?),
+        Err(_) => anyhow::bail!("connect timed out after {:?}", limit),
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum ClipboardContent {
@@ -191,7 +210,7 @@ impl SyncClient {
         tx: mpsc::UnboundedSender<ClipboardMessage>,
         mut rx: broadcast::Receiver<ClipboardContent>,
     ) -> Result<()> {
-        let stream = TcpStream::connect(self.addr).await?;
+        let stream = with_connect_timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr)).await?;
         println!("Connected to server at {}", self.addr);
 
         let (mut read_half, mut write_half) = stream.into_split();
@@ -256,5 +275,55 @@ impl SyncClient {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    // The wrapper is tested on futures, not sockets, so no network is needed.
+    // The limits are real but tiny (tens of ms).
+
+    #[tokio::test]
+    async fn connect_that_never_completes_times_out() {
+        let started = std::time::Instant::now();
+        let err = with_connect_timeout(
+            Duration::from_millis(50),
+            std::future::pending::<io::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "connect timed out after 50ms");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn connect_timeout_is_ten_seconds() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(
+            format!("connect timed out after {:?}", CONNECT_TIMEOUT),
+            "connect timed out after 10s"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_connect_passes_through() {
+        let v = with_connect_timeout(Duration::from_secs(5), async { io::Result::Ok(7) })
+            .await
+            .unwrap();
+        assert_eq!(v, 7);
+    }
+
+    #[tokio::test]
+    async fn connect_error_is_passed_through_unchanged() {
+        let err = with_connect_timeout(Duration::from_secs(5), async {
+            io::Result::<()>::Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        })
+        .await
+        .unwrap_err();
+        let io_err = err.downcast_ref::<io::Error>().expect("io error kept");
+        assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
     }
 }
