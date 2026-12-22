@@ -3,8 +3,10 @@ mod modules;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use modules::clipboard::ClipboardMonitor;
+use modules::reconnect::{format_remaining, ReconnectDeadline, RECONNECT_TIMEOUT};
 use modules::sync::{ClipboardContent, ClipboardMessage, SyncClient, SyncServer};
 use std::net::SocketAddr;
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc};
 
 #[derive(Parser)]
@@ -214,7 +216,14 @@ async fn run_client(server_addr: SocketAddr, _listen_addr: SocketAddr) -> Result
 
     // Task to maintain connection with server (bidirectional)
     let to_server_for_connection = to_server_tx.clone();
+    // `SyncClient::connect_bidirectional` returns `Err` only when the TCP
+    // connect itself fails; once connected it always ends with `Ok(())` (also
+    // when the connection later breaks on a read/write error, which is only
+    // logged). So `Ok` means "a connection was established", and ends the
+    // current failure streak; `Err` is a failed attempt.
     let connection_handle = tokio::spawn(async move {
+        // The clock starts now, so the initial connect attempt is covered too.
+        let mut deadline = ReconnectDeadline::new(RECONNECT_TIMEOUT, Instant::now());
         loop {
             let to_server_rx = to_server_for_connection.subscribe();
             match client
@@ -222,10 +231,31 @@ async fn run_client(server_addr: SocketAddr, _listen_addr: SocketAddr) -> Result
                 .await
             {
                 Ok(_) => {
+                    // Failures are counted from the moment the connection ended.
+                    deadline.reset(Instant::now());
                     println!("Connection closed, reconnecting...");
                 }
                 Err(e) => {
-                    eprintln!("Connection error: {}, retrying in 5s...", e);
+                    let now = Instant::now();
+                    if deadline.expired(now) {
+                        eprintln!("Connection error: {}", e);
+                        println!(
+                            "Giving up: unable to reach the server for {}s. Restart copi to try again.",
+                            RECONNECT_TIMEOUT.as_secs()
+                        );
+                        // Return normally instead of Err/exit: an Err would make
+                        // `try_join!` below tear down the clipboard task and end
+                        // the process, which launchd KeepAlive would immediately
+                        // restart, defeating the give-up. With `()` the process
+                        // stays alive (the clipboard task keeps running) and
+                        // just stops connecting.
+                        return;
+                    }
+                    eprintln!(
+                        "Connection error: {}, retrying in 5s ({} left)...",
+                        e,
+                        format_remaining(deadline.remaining(now))
+                    );
                 }
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
