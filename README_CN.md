@@ -148,6 +148,18 @@ copi client --server 192.168.1.100:9527
 - ✅ 图片（PNG、JPEG 等格式，内部转换为 PNG）
 - ⏳ 未来可能支持：文件、富文本等
 
+### 托盘应用（macOS）
+
+`copi-tray` 是一个可选的菜单栏应用，用于管理以 launchd LaunchAgent 方式运行的 `copi client`：显示状态（绿色已连接 / 黄色重连中 / 红色已停止 / 灰色未加载）、重启 copi、查看最近日志或在“控制台”中打开日志。
+
+copi client 的 LaunchAgent plist 必须把 `StandardOutPath` 和 `StandardErrorPath` 指向同一个文件，并把该文件作为 `--log` 传给 `copi-tray`（连接错误输出在 stderr 上）。plist 示例见英文 README。
+
+```bash
+cargo install --path . --features tray --bin copi-tray
+```
+
+参数（`--label`、`--log`、`--plist`、`--interval-secs`）及开机自启的 plist 示例见 [README.md](README.md#tray-app-macos)。
+
 ## 工作原理
 
 1. **服务器端**：
