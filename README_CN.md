@@ -142,6 +142,8 @@ copi client --server 192.168.1.100:9527
 
 客户端会自动监听本地剪贴板变化（包括文本和图片），并与服务器同步。
 
+如果无法连接服务器（启动时或断线后），客户端每 5 秒重试一次，最多持续 5 分钟；超时后会放弃（日志：`Giving up: unable to reach the server for 300s. Restart copi to try again.`），不再重试，直到重启（例如在托盘应用中点击 **Restart copi**，或执行 `launchctl kickstart -k gui/$(id -u)/com.copi.client`）。进程本身不会退出，因此 launchd 的 `KeepAlive` 不会自动将其拉起。
+
 ### 支持的剪贴板内容
 
 - ✅ 纯文本
@@ -185,6 +187,7 @@ src/
 └── modules/
     ├── mod.rs             # 模块声明
     ├── clipboard.rs       # 剪贴板监控模块
+    ├── reconnect.rs       # 客户端重连超时（5 分钟）
     └── sync.rs            # 网络同步模块
 ```
 

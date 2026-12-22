@@ -142,6 +142,8 @@ copi client --server 192.168.1.100:9527
 
 The client automatically monitors local clipboard changes (including text and images) and syncs with the server.
 
+If the server cannot be reached (at startup or after a disconnection), the client retries every 5 seconds for up to 5 minutes. After that it gives up (`Giving up: unable to reach the server for 300s. Restart copi to try again.`) and stops trying until restarted, e.g. with **Restart copi** in the tray app or `launchctl kickstart -k gui/$(id -u)/com.copi.client`. The process keeps running, so a launchd `KeepAlive` agent does not restart it by itself.
+
 ### Supported Clipboard Content
 
 - ✅ Plain text
@@ -263,6 +265,7 @@ src/
 ├── modules/
 │   ├── mod.rs             # Module declarations
 │   ├── clipboard.rs       # Clipboard monitoring module
+│   ├── reconnect.rs       # Client reconnect deadline (5 minutes)
 │   └── sync.rs            # Network synchronization module
 └── tray/                   # copi-tray (macOS menu bar app, `tray` feature)
     ├── main.rs            # CLI flags and entry point
