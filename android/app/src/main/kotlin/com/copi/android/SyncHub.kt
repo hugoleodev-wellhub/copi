@@ -2,8 +2,7 @@ package com.copi.android
 
 import android.os.Handler
 import android.os.Looper
-import com.copi.protocol.ClipboardContent
-import com.copi.protocol.ClipboardMessage
+import com.copi.sync.OutgoingMessage
 import com.copi.sync.SendResult
 import com.copi.sync.SyncSession
 import com.copi.sync.SyncState
@@ -77,17 +76,12 @@ internal object SyncHub {
     }
 
     /**
-     * Sends [text] to the PC through the running session as a text message stamped with the current time
-     * and the session's own client id, or returns [SendResult.NotConnected] when the service is not running.
+     * Sends [text] to the PC through the running session as an [OutgoingMessage.text] (current time, the
+     * session's own client id), or returns [SendResult.NotConnected] when the service is not running.
      * Blocking, like [SyncSession.send]: call it off the main thread. The text is never logged or stored.
      */
     fun sendText(text: String): SendResult {
         val current = active ?: return SendResult.NotConnected
-        val message = ClipboardMessage(
-            content = ClipboardContent.Text(text),
-            timestamp = System.currentTimeMillis() / 1000,
-            clientId = current.clientId,
-        )
-        return current.session.send(message)
+        return current.session.send(OutgoingMessage.text(text, current.clientId, System.currentTimeMillis() / 1000))
     }
 }
