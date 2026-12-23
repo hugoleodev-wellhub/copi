@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import com.copi.sync.Preview
+import com.copi.sync.PreviewResult
 import com.copi.sync.SendOutcome
 import com.copi.sync.SendPolicy
 
@@ -20,10 +21,12 @@ import com.copi.sync.SendPolicy
  * button transmits. The cost is one extra tap on every share.
  *
  * Only `ACTION_SEND` with type `text/plain` and `EXTRA_TEXT` are read; nothing else in the intent is looked
- * at. Anything else, or empty or oversized text, is refused with a Toast. The preview is a short single line
- * with control and direction-changing characters removed ([Preview]), so what the sender chose to write
- * cannot reshape the dialog. The buttons ignore touches while another window overlays them. The text is not
- * logged (only its length, at debug level) or stored.
+ * at. Anything else, or empty or oversized text, is refused with a Toast. The preview shows the first
+ * 1000 characters with invisible characters and line breaks made visible as markers ([Preview]),
+ * followed by a summary of the whole text (characters, lines, invisible characters, how much is not shown), so
+ * the sender cannot hide what is sent behind zero-width characters or a long first line. It cannot tell
+ * lookalike letters of other scripts apart (accepted residual risk, see [Preview]). The buttons ignore touches while another window overlays
+ * them. The text is not logged (only its length, at debug level) or stored.
  */
 class ShareActivity : Activity() {
     private var dialog: AlertDialog? = null
@@ -54,9 +57,7 @@ class ShareActivity : Activity() {
     }
 
     private fun confirm(text: CharSequence) {
-        val length = text.length
-        val message = Preview.of(text, PREVIEW_CHARS) + "\n\n" +
-            resources.getQuantityString(R.plurals.share_length, length, length)
+        val message = preview(Preview.of(text, PREVIEW_CHARS))
         val shown = AlertDialog.Builder(this)
             .setTitle(R.string.share_confirm_title)
             .setMessage(message)
@@ -69,6 +70,30 @@ class ShareActivity : Activity() {
         // Do not accept a tap that another app's overlay is drawn on top of.
         shown.getButton(DialogInterface.BUTTON_POSITIVE).filterTouchesWhenObscured = true
         shown.getButton(DialogInterface.BUTTON_NEGATIVE).filterTouchesWhenObscured = true
+    }
+
+    /**
+     * The dialog text: the excerpt, then a summary that is always there. Its numbers come from the whole text,
+     * so a hidden multi-line tail or invisible characters beyond the excerpt are flagged too.
+     */
+    private fun preview(result: PreviewResult): String {
+        val res = resources
+        val summary = ArrayList<String>(4)
+        summary += getString(
+            R.string.share_summary_totals,
+            res.getQuantityString(R.plurals.share_summary_chars, result.totalChars, result.totalChars),
+            res.getQuantityString(R.plurals.share_summary_lines, result.lineCount, result.lineCount),
+        )
+        if (result.hiddenCount > 0) {
+            summary += res.getQuantityString(R.plurals.share_summary_hidden, result.hiddenCount, result.hiddenCount)
+        }
+        if (result.unusualSpaceCount > 0) {
+            summary += res.getQuantityString(R.plurals.share_summary_spaces, result.unusualSpaceCount, result.unusualSpaceCount)
+        }
+        if (result.truncated) {
+            summary += res.getQuantityString(R.plurals.share_summary_more, result.notShownChars, result.notShownChars)
+        }
+        return result.text + "\n\n" + summary.joinToString("\n")
     }
 
     /** The shared text, or null when this is not a plain-text share. Reads `EXTRA_TEXT` only. */
@@ -84,6 +109,6 @@ class ShareActivity : Activity() {
 
     private companion object {
         const val TAG = "copi"
-        const val PREVIEW_CHARS = 200
+        const val PREVIEW_CHARS = 1000
     }
 }

@@ -49,9 +49,27 @@
     <string name="share_label">copi (send to PC)</string>
     <string name="share_confirm_title">Send to your PC?</string>
     <string name="share_send">Send</string>
-    <plurals name="share_length">
+    <!-- The summary under the preview in the share dialog; "invisible" counts include the part not shown -->
+    <plurals name="share_summary_chars">
         <item quantity="one">%1$,d character</item>
         <item quantity="other">%1$,d characters</item>
+    </plurals>
+    <plurals name="share_summary_lines">
+        <item quantity="one">%1$,d line</item>
+        <item quantity="other">%1$,d lines</item>
+    </plurals>
+    <string name="share_summary_totals">%1$s, %2$s</string>
+    <plurals name="share_summary_hidden">
+        <item quantity="one">%1$,d invisible character, shown as ▯</item>
+        <item quantity="other">%1$,d invisible characters, shown as ▯</item>
+    </plurals>
+    <plurals name="share_summary_spaces">
+        <item quantity="one">%1$,d unusual space, shown as ·</item>
+        <item quantity="other">%1$,d unusual spaces, shown as ·</item>
+    </plurals>
+    <plurals name="share_summary_more">
+        <item quantity="one">%1$,d more character not shown</item>
+        <item quantity="other">%1$,d more characters not shown</item>
     </plurals>
     <string name="send_sent">Sent to PC</string>
     <string name="send_not_connected">Not connected — start copi sync first</string>
