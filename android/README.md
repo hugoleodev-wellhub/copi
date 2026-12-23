@@ -203,7 +203,8 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   covers one that does not, which matters because the server address is usually a Tailscale one. Both use
   `ACCESS_NETWORK_STATE`, already declared: no new permission. The Android reference does not say whether an
   already-present network is replayed as `onAvailable` on registration; the app records what existed at
-  registration and ignores only that one replay.
+  registration and ignores only that one event. If the guess is wrong, that event is a genuine one (see
+  "Not verified" below).
 - **`send(message)`**: phone to PC direction, thread-safe, one frame at a time. Returns `Sent`,
   `NotConnected` (nothing is queued), `TooLarge` (the encoded message exceeds the frame limit; the connection
   is untouched) or `Failed` (another framing problem, or the write failed and the connection is dropped). It
@@ -270,10 +271,18 @@ only keeps the socket alive.
 
   **Not verified (reconnect triggers):** a real Tailscale client, or any VPN other than that test app; whether
   a given vendor's ROM delivers the callbacks the same way; Android versions below 17 (in particular whether the
-  platform replays an existing network to a new callback the same way; the app's replay handling assumes it
-  does and costs at most one ignored event if it does not); a host name that really resolves to an IPv6 and an
+  platform replays an existing network to a new callback the same way); a host name that really resolves to an IPv6 and an
   IPv4 address on a device (the multi-address fallback is covered by JVM tests, one of them with real
   `::1`/`127.0.0.1` loopback sockets, and could not be exercised on the emulator: its host is IPv4 only).
+
+  The replay handling rests on a behaviour observed on API 37 (a newly registered callback is immediately
+  given the current network), which Android's documentation does not state. It is a guess about the platform,
+  and a wrong guess costs a real event: if no replay arrives, the first genuine event is the one ignored (one
+  missed nudge; the backoff still applies). Two cases that were not tried: a VPN that does
+  not apply to this app (work-profile or per-app VPN) may be counted as present at registration while no replay
+  of it arrives, so the first real VPN-up event is ignored as if it were the replay; and a captive-portal or
+  no-internet network as the default network at start counts as "a network existed" (the app does not check
+  that it has working internet), so its replay is ignored and the move to a working network is the next event (which does nudge).
 
   **Not verified:** Android versions below 17 (the API 29 to 33 `Intent` overload of
   `startActivityAndCollapse` is untested); real devices; vendor-modified Quick Settings; the first clipboard
