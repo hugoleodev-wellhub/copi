@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -73,10 +74,11 @@ class SyncSessionAddressesTest : SessionFixture() {
         addresses: () -> List<InetAddress>,
         connectTimeoutMs: Int = 10_000,
         backoff: Backoff = fastBackoff(),
+        socketFactory: () -> Socket = rig.socketFactory(),
     ) = session(
         config = SyncConfig("example.test", server.port, "android-test", connectTimeoutMs = connectTimeoutMs),
         backoff = backoff,
-        socketFactory = rig.socketFactory(),
+        socketFactory = socketFactory,
         resolver = { addresses() },
     )
 
@@ -224,5 +226,63 @@ class SyncSessionAddressesTest : SessionFixture() {
         assertEquals(listOf(1, 2), rig.octets())
         assertEquals(SyncState.Stopped, recorder.history.last())
         assertFalse(recorder.history.any { it is SyncState.Connected })
+    }
+
+    // --- aborting between two attempts (not during one) ----------------------------------------------------
+
+    /**
+     * A socket factory that runs [action] when it is asked for its [call]th socket: that is after the previous
+     * address failed and before the next attempt's check of the abort flags, the one window the other abort
+     * tests (which hit a connect in progress) never reach.
+     */
+    private fun factoryRunning(rig: Rig, call: Int, action: () -> Unit): () -> Socket {
+        val base = rig.socketFactory()
+        val calls = AtomicInteger()
+        return {
+            if (calls.incrementAndGet() == call) action()
+            base()
+        }
+    }
+
+    @Test
+    fun `nudge between two attempts skips the rest of the cycle and restarts it at once`() {
+        val rig = Rig(mapOf(1 to Behaviour.Refuse, 2 to Behaviour.BlackHole, 3 to Behaviour.Refuse))
+        val lookups = AtomicInteger()
+        val longBackoff = Backoff(minDelayMs = 60_000, maxDelayMs = 60_000, jitterFraction = 0.0, random = { 0.0 })
+        val sessionRef = AtomicReference<SyncSession>()
+        val session = sessionFor(
+            rig, { lookups.incrementAndGet(); (1..3).map(::addr) }, backoff = longBackoff,
+            socketFactory = factoryRunning(rig, call = 2) { sessionRef.get().nudge() },
+        )
+        sessionRef.set(session)
+        session.start()
+
+        val disconnected = recorder.awaitState<SyncState.Disconnected>()
+        assertEquals(0, disconnected.willRetryInMs) // nudge semantics, not the 60 s backoff
+        assertEquals("network change, reconnecting", disconnected.reason)
+        assertTrue(eventually(1_000) { rig.attempts.size >= 2 }, "the next cycle: ${rig.octets()}")
+        // Address 2 was skipped: the cycle restarted at address 1 (it would be [1, 2] if address 2 were still tried).
+        assertEquals(listOf(1, 1), rig.octets().take(2))
+        assertEquals(2, lookups.get()) // resolved again for the new cycle
+        assertFalse(recorder.history.any { it is SyncState.Connected })
+    }
+
+    @Test
+    fun `stop between two attempts tries nothing more and stops once`() {
+        val rig = Rig(mapOf(1 to Behaviour.Refuse, 2 to Behaviour.BlackHole, 3 to Behaviour.Refuse))
+        val sessionRef = AtomicReference<SyncSession>()
+        val session = sessionFor(
+            rig, { (1..3).map(::addr) }, connectTimeoutMs = 500,
+            socketFactory = factoryRunning(rig, call = 2) { sessionRef.get().stop() },
+        )
+        sessionRef.set(session)
+        session.start()
+
+        assertTrue(eventually(1_000) { liveSyncThreads().isEmpty() }, "leaked: ${liveSyncThreads()}")
+        Thread.sleep(100)
+        assertEquals(listOf(1), rig.octets()) // address 2 was never attempted
+        assertEquals(1, recorder.history.count { it == SyncState.Stopped })
+        assertFalse(recorder.history.any { it is SyncState.Connected })
+        assertFalse(recorder.history.any { it is SyncState.Disconnected }, "no reconnect scheduled: ${recorder.history}")
     }
 }
