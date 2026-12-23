@@ -1,5 +1,8 @@
 package com.copi.sync
 
+import com.copi.protocol.ClipboardCodec
+import com.copi.protocol.ClipboardMessage
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.Socket
 import kotlin.test.AfterTest
@@ -16,9 +19,10 @@ abstract class SessionFixture {
         socketFactory: () -> Socket = { Socket() },
         resolver: (String) -> InetAddress = { InetAddress.getByName(it) },
         clock: () -> Long = { System.nanoTime() / 1_000_000 },
+        readFrame: (InputStream) -> ClipboardMessage = ClipboardCodec::readMessage,
     ): SyncSession = SyncSession(
         config, recorder, backoff,
-        socketFactory = socketFactory, resolver = resolver, clock = clock,
+        socketFactory = socketFactory, resolver = resolver, clock = clock, readFrame = readFrame,
     ).also { sessions += it }
 
     @AfterTest

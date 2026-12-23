@@ -117,8 +117,12 @@ fun config(
     port: Int,
     clientId: String = "android-test",
     frameTimeoutMs: Long = 30_000,
+    frameBytesPerSecond: Long = 64_000,
     healthyConnectionMs: Long = 10_000,
-) = SyncConfig("127.0.0.1", port, clientId, frameTimeoutMs = frameTimeoutMs, healthyConnectionMs = healthyConnectionMs)
+) = SyncConfig(
+    "127.0.0.1", port, clientId,
+    frameTimeoutMs = frameTimeoutMs, frameBytesPerSecond = frameBytesPerSecond, healthyConnectionMs = healthyConnectionMs,
+)
 
 fun liveSyncThreads(): List<Thread> =
     Thread.getAllStackTraces().keys.filter { it.isAlive && it.name.startsWith(SyncSession.THREAD_PREFIX) }

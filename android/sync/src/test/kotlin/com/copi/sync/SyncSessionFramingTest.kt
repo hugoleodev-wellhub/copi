@@ -23,7 +23,8 @@ class SyncSessionFramingTest : SessionFixture() {
         session(config(server.port, frameTimeoutMs = 200)).start()
         val conn = server.awaitConnection()
         conn.sendRaw(int32(100) + byteArrayOf(1, 2, 3)) // length prefix and a few bytes, then silence
-        assertReconnectsAndRecovers { assertTrue(it.contains("200ms"), it) }
+        // base 200 ms + 100 announced bytes at the default 64,000 B/s (1 ms, rounded down)
+        assertReconnectsAndRecovers { assertEquals("frame not completed within 201ms", it) }
     }
 
     @Test
@@ -41,7 +42,8 @@ class SyncSessionFramingTest : SessionFixture() {
                 // the client hung up
             }
         }.apply { isDaemon = true; start() }
-        assertReconnectsAndRecovers { assertTrue(it.contains("300ms"), it) }
+        // base 300 ms + 1,000 announced bytes at 64,000 B/s (15 ms, rounded down)
+        assertReconnectsAndRecovers { assertEquals("frame not completed within 315ms", it) }
         trickler.join()
     }
 

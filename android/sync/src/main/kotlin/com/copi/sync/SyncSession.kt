@@ -11,6 +11,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.ByteBuffer
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,7 +24,11 @@ import kotlin.concurrent.withLock
  * @property host server host name or IP (a Tailscale address or MagicDNS name); resolved again on every attempt
  * @property clientId this client's id (see [ClientId]); messages carrying it are our own echoes
  * @property connectTimeoutMs TCP connect timeout, same as the Rust client's `CONNECT_TIMEOUT`
- * @property frameTimeoutMs once the first byte of a frame has arrived, the whole frame must arrive within this
+ * @property frameTimeoutMs base allowance for a frame: once its first byte has arrived, the whole frame must
+ *   arrive within this plus [frameBytesPerSecond]-scaled time for the length it announces
+ * @property frameBytesPerSecond the slowest sustained rate a frame may arrive at: a frame announcing `n` bytes
+ *   gets `frameTimeoutMs + n / frameBytesPerSecond` in total (10 MB: about 186 s with the defaults), so a big
+ *   frame on a slow link is not lost, while a stalled or trickling peer is still cut off
  * @property healthyConnectionMs a connection that stayed up this long resets the reconnect backoff
  */
 public data class SyncConfig(
@@ -32,8 +37,14 @@ public data class SyncConfig(
     val clientId: String,
     val connectTimeoutMs: Int = 10_000,
     val frameTimeoutMs: Long = 30_000,
+    val frameBytesPerSecond: Long = 64_000,
     val healthyConnectionMs: Long = 10_000,
-)
+) {
+    init {
+        require(frameTimeoutMs > 0) { "frameTimeoutMs must be positive" }
+        require(frameBytesPerSecond > 0) { "frameBytesPerSecond must be positive" }
+    }
+}
 
 /**
  * One long-lived, self-reconnecting connection to a copi server.
@@ -47,12 +58,15 @@ public data class SyncConfig(
  * `client_id` are delivered.
  *
  * **Timeouts.** The server sends nothing when the clipboard is idle (no heartbeats), so waiting for a frame
- * to start blocks forever. Once its first byte has arrived the whole frame has [SyncConfig.frameTimeoutMs]
- * to complete, so a peer that announces a (up to 10 MB) frame and stalls cannot pin a buffer and the
- * thread. Because an idle half-open connection is otherwise only noticed by TCP keep-alive (hours),
+ * to start blocks forever. Once its first byte has arrived the whole frame has to complete within
+ * [SyncConfig.frameTimeoutMs] plus time proportional to the length it announces
+ * ([SyncConfig.frameBytesPerSecond]), so a peer that announces a (up to 10 MB) frame and stalls cannot pin
+ * a buffer and the thread, while a big frame that really is arriving, slowly, is not given up on. Because an idle half-open connection is otherwise only noticed by TCP keep-alive (hours),
  * callers should call [nudge] when the network changes.
  *
- * **Failures.** Any [IOException] ends the connection. After a [ProtocolException] the stream may be out
+ * **Failures.** Any [IOException] ends the connection. A frame too big for the device's heap
+ * ([OutOfMemoryError] while reading or decoding it, the one [Error] that is handled) ends it too, with a
+ * fixed reason and no content; the memory is released and the session reconnects. After a [ProtocolException] the stream may be out
  * of sync (a bad length), so there is no resync attempt: the socket is dropped and a new one opened.
  *
  * **Reconnecting.** Delays come from [Backoff] (1 s doubling to 60 s by default, jittered), and the
@@ -68,6 +82,8 @@ public data class SyncConfig(
  * @param socketFactory creates the (unconnected) socket for each attempt
  * @param resolver host name to address, called on every attempt so a failed or stale lookup is never cached
  * @param clock monotonic milliseconds, used to tell healthy connections from flapping ones
+ * @param readFrame reads and decodes one frame once it has started; [ClipboardCodec.readMessage] in
+ *   production, replaceable so tests can simulate a frame the heap cannot hold
  */
 public class SyncSession(
     private val config: SyncConfig,
@@ -78,6 +94,7 @@ public class SyncSession(
     private val clock: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
     private val threadFactory: ThreadFactory = DaemonThreadFactory(),
     private val logger: (String) -> Unit = {},
+    private val readFrame: (InputStream) -> ClipboardMessage = ClipboardCodec::readMessage,
 ) {
     /** What the worker, [nudge] and [stop] share; every field below is guarded by it. */
     private val lock = ReentrantLock()
@@ -178,7 +195,7 @@ public class SyncSession(
         val reason = try {
             connectAndRead(state)
         } catch (e: Exception) {
-            describe(e, state.connected)
+            describe(e, state)
         } finally {
             connection = null
             lock.withLock {
@@ -201,6 +218,7 @@ public class SyncSession(
     private class AttemptState {
         var connected = false
         var connectedAt = -1L
+        var input: FrameInput? = null
     }
 
     /** Returns the reason the connection ended when that is not an exception; throws otherwise. */
@@ -219,14 +237,23 @@ public class SyncSession(
         socket.tcpNoDelay = true
         socket.keepAlive = true
 
-        val conn = Connection(socket, config.frameTimeoutMs)
+        val conn = Connection(socket, config)
         connection = conn
+        state.input = conn.input
         state.connected = true
         state.connectedAt = clock()
         emit { listener.onState(SyncState.Connected("${address.hostAddress}:${config.port}")) }
 
         while (conn.input.awaitFrame()) {
-            val message = ClipboardCodec.readMessage(conn.input)
+            val message = try {
+                readFrame(conn.input)
+            } catch (_: OutOfMemoryError) {
+                // Only this allocation-heavy step is covered: a frame of up to 10 MB is held as bytes, as
+                // text and as parsed strings at once. Its references are gone once this unwinds, the
+                // socket is closed by the caller, and the next attempt starts clean.
+                logger("out of memory while reading a frame")
+                return FRAME_TOO_LARGE
+            }
             backoff.reset() // the link demonstrably works
             if (message.clientId == config.clientId) continue // our own echo
             emit { listener.onMessage(message) }
@@ -262,10 +289,10 @@ public class SyncSession(
 
     // --- failure descriptions: exception types and fixed text only -----------------------------------
 
-    private fun describe(e: Exception, connected: Boolean): String = when (e) {
+    private fun describe(e: Exception, state: AttemptState): String = when (e) {
         is ProtocolException -> "protocol error: ${e.message}" // built from fixed text and numbers only
         is SocketTimeoutException ->
-            if (connected) "frame not completed within ${config.frameTimeoutMs}ms" else "connect timed out"
+            if (state.connected) "frame not completed within ${state.input?.allowedMs ?: config.frameTimeoutMs}ms" else "connect timed out"
         is EOFException -> "connection closed in the middle of a frame"
         is UnknownHostException -> "cannot resolve ${config.host}"
         is IOException -> describeIo(e)
@@ -283,9 +310,9 @@ public class SyncSession(
     }
 
     /** The output half and the frame-aware input half of a connected socket. */
-    private class Connection(val socket: Socket, frameTimeoutMs: Long) {
+    private class Connection(val socket: Socket, config: SyncConfig) {
         val output = socket.getOutputStream()
-        val input = FrameInput(socket, frameTimeoutMs)
+        val input = FrameInput(socket, config.frameTimeoutMs, config.frameBytesPerSecond)
 
         fun close() {
             try {
@@ -298,22 +325,49 @@ public class SyncSession(
 
     /**
      * Applies the "no timeout while idle, bounded once a frame started" rule to the socket's input without
-     * touching the codec: [awaitFrame] blocks with no timeout for the first byte, then every read of
-     * that frame is limited to what remains of one [frameTimeoutMs] deadline for the entire frame, so
-     * a slow trickle cannot stretch it either.
+     * touching the codec's rules.
+     *
+     * [awaitFrame] blocks with no timeout for the first byte. Then it reads the rest of the 4-byte length
+     * prefix itself (within the base allowance) to learn how long the frame is, sets one deadline for the
+     * entire frame, `base + length / rate` (so a slow trickle cannot stretch it, and a big frame gets time
+     * to arrive), and replays the prefix to the codec, which still decides whether the length is valid:
+     * for a length it rejects it throws before reading anything else, so the deadline never applies.
      */
-    private class FrameInput(private val socket: Socket, private val frameTimeoutMs: Long) : InputStream() {
+    private class FrameInput(
+        private val socket: Socket,
+        private val baseTimeoutMs: Long,
+        private val bytesPerSecond: Long,
+    ) : InputStream() {
         private val raw = socket.getInputStream()
-        private var firstByte = -1
+        private val prefix = ByteArray(PREFIX_SIZE)
+        private var replayed = PREFIX_SIZE // how much of [prefix] the codec has been given; all of it: nothing to replay
         private var deadlineNanos = 0L
+
+        /** What the current frame was given in total, for the failure reason. */
+        @Volatile var allowedMs: Long = baseTimeoutMs
+            private set
 
         /** Blocks until a frame starts (true) or the peer closed the connection between frames (false). */
         fun awaitFrame(): Boolean {
             socket.soTimeout = 0
             val first = raw.read()
             if (first < 0) return false
-            firstByte = first
-            deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(frameTimeoutMs)
+            val startedNanos = System.nanoTime()
+            allowedMs = baseTimeoutMs
+            deadlineNanos = startedNanos + TimeUnit.MILLISECONDS.toNanos(baseTimeoutMs)
+            prefix[0] = first.toByte()
+            var have = 1
+            while (have < PREFIX_SIZE) {
+                val n = readWithinDeadline(prefix, have, PREFIX_SIZE - have)
+                if (n < 0) throw EOFException("Stream ended after $have of $PREFIX_SIZE bytes of length prefix")
+                have += n
+            }
+            // The bound only limits how much time a length can earn; whether it is valid is the codec's call.
+            val announced = ByteBuffer.wrap(prefix).getInt().toLong() and U32_MAX
+            val earned = announced.coerceAtMost(ClipboardCodec.MAX_FRAME_LENGTH.toLong())
+            allowedMs = (baseTimeoutMs + earned * MILLIS_PER_SECOND / bytesPerSecond).coerceAtMost(MAX_FRAME_ALLOWANCE_MS)
+            deadlineNanos = startedNanos + TimeUnit.MILLISECONDS.toNanos(allowedMs)
+            replayed = 0
             return true
         }
 
@@ -324,11 +378,16 @@ public class SyncSession(
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
-            if (firstByte >= 0) {
-                buffer[offset] = firstByte.toByte()
-                firstByte = -1
-                return 1
+            if (replayed < PREFIX_SIZE) {
+                val n = minOf(length, PREFIX_SIZE - replayed)
+                System.arraycopy(prefix, replayed, buffer, offset, n)
+                replayed += n
+                return n
             }
+            return readWithinDeadline(buffer, offset, length)
+        }
+
+        private fun readWithinDeadline(buffer: ByteArray, offset: Int, length: Int): Int {
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
             if (remainingMs <= 0) throw SocketTimeoutException("frame deadline passed")
             socket.soTimeout = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -348,7 +407,16 @@ public class SyncSession(
         /** How long [stop] waits for the worker. */
         public const val JOIN_TIMEOUT_MS: Long = 2_000
 
+        /** The reason shown when a frame does not fit in memory. Fixed text: the frame is never described. */
+        private const val FRAME_TOO_LARGE = "frame too large for this device"
+
         private const val NANOS_PER_MILLI = 1_000_000L
+        private const val MILLIS_PER_SECOND = 1_000L
+        private const val PREFIX_SIZE = 4
+
+        /** Ceiling for any one frame's allowance, whatever the configuration, so the deadline arithmetic cannot overflow. */
+        private val MAX_FRAME_ALLOWANCE_MS = TimeUnit.HOURS.toMillis(1)
+        private const val U32_MAX = 0xFFFF_FFFFL
         private val counter = AtomicInteger()
     }
 }
