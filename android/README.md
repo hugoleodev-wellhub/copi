@@ -1,16 +1,17 @@
 # Copi Android client
 
 Android client for [copi](../README.md) clipboard sync. This directory currently holds the Gradle
-skeleton, the wire-protocol codec and the connection/reconnect logic; the foreground service, the
-Quick Settings tile and the share target land in follow-up PRs.
+skeleton, the wire-protocol codec, the connection/reconnect logic and the app that receives the PC's
+clipboard on the phone (foreground service and a small settings screen); the Quick Settings tile and the
+share target (phone to PC) land in a follow-up PR.
 
 ## Modules
 
 | Module | What it is |
 | --- | --- |
 | `:protocol` | Pure Kotlin/JVM library (no Android dependencies): `ClipboardMessage`, `ClipboardContent`, and `ClipboardCodec` (framing + JSON). Tested with plain JUnit. |
-| `:sync` | Pure Kotlin/JVM library (plain threads, no coroutines, no Android dependencies, depends on `:protocol`): `SyncSession`, a self-reconnecting connection to the server, plus `Backoff` and `ClientId`. Tested against a fake server on loopback sockets. |
-| `:app` | Android application (`com.copi.android`, minSdk 29, compileSdk/targetSdk 36). A placeholder screen for now; depends on `:protocol`. |
+| `:sync` | Pure Kotlin/JVM library (plain threads, no coroutines, no Android dependencies, depends on `:protocol`): `SyncSession`, a self-reconnecting connection to the server, plus `Backoff`, `ClientId`, `Endpoint` (parsing the address the user types) and `ClipWrite` (what a received message becomes on the clipboard). Tested against a fake server on loopback sockets. |
+| `:app` | Android application (`com.copi.android`, minSdk 29, compileSdk/targetSdk 36): `SyncService` (foreground service), `MainActivity` (settings and status). Plain Android framework views, no AndroidX or other third-party dependencies; depends on `:sync`. |
 
 ## Build and test
 
@@ -21,10 +22,46 @@ cd android
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties   # gitignored
 JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 ANDROID_HOME=~/Library/Android/sdk \
-./gradlew :protocol:test assembleDebug
+./gradlew :protocol:test :sync:test assembleDebug
 ```
 
-`./gradlew :protocol:test` alone needs no Android SDK. `./gradlew lint` runs Android lint.
+`./gradlew :protocol:test :sync:test` needs no Android SDK. `./gradlew lint` runs Android lint.
+
+## Install and use
+
+Install the debug build on a phone (USB debugging on, or an emulator) with `./gradlew installDebug`, or open
+the `android/` directory in Android Studio and run the `app` configuration.
+
+1. Run the copi server on your PC so that the phone can reach it, e.g. `copi server --addr 0.0.0.0:9527`
+   (or with `--relay-only`). With Tailscale, use the PC's Tailscale IP (`100.x.y.z`) or MagicDNS name.
+2. Open the app, enter `host` or `host:port` in the server field (port 9527 if you leave it out, IPv6 as
+   `[addr]:port`) and tap **Start**. On Android 13+ the app asks to show notifications; if you say no, sync
+   still runs but its notification (status and Stop button) is hidden, and the app says so.
+3. While the service runs, a "copi" notification shows the state (Connecting, Connected to ..., Reconnecting
+   in N s: reason). Text and HTML copied on the PC land on the phone's clipboard.
+4. To stop, tap **Stop** in the app or in the notification. The address is remembered on the device.
+
+What works now: PC to phone, text and HTML (the HTML keeps its markup, with a plain-text fallback for apps that
+only paste text). Images are ignored (the screen counts them: "images not supported yet"). Phone to PC is not
+built yet; it comes with the Quick Settings tile and the share target in the next PR.
+
+Things to know:
+
+- **Not encrypted.** The protocol is plain TCP with no authentication, like the rest of copi. Use it only over
+  Tailscale or another private network, and never expose the server port to the internet.
+- **Clipboard limits.** Android 10+ lets apps write the clipboard from the background but not read it (see
+  below), which is why this direction needs no special permission.
+- **It keeps reconnecting.** The service never gives up while it runs: a dead server, a lost network or a
+  half-open connection is retried with a growing delay (1 s up to 60 s), and a change of network triggers an
+  immediate retry.
+- **Battery / Doze.** The app does not ask for a battery-optimisation exemption. A foreground service is
+  exempt from most background limits, but some vendors' battery savers still kill it; if the connection keeps
+  dying, exempt Copi in the system's battery settings.
+- **If Android kills the service** (low memory, a vendor battery saver, a force stop) it is not restarted by
+  itself: Android 12+ forbids starting a foreground service from the background, so the service is
+  deliberately not sticky. Open the app and tap Start again.
+- **No hooks for other apps.** The service is not exported and the address is read only from the app's own
+  settings, so no other app can point the clipboard sync at its own server.
 
 ## Wire protocol
 
@@ -57,7 +94,7 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   20% of random jitter. It restarts at 1 s after a connection that lasted 10 s or more, after any frame
   received, and after `nudge()`. EOF, I/O errors and decode errors (`ProtocolException`: the stream may be
   out of sync, so no resync is attempted) all end the connection and lead to a reconnect.
-- **`nudge()`**: to be called on "network available" (wired up in the app PR). It aborts the current attempt
+- **`nudge()`**: to be called on "network available" and "network lost" (`SyncService` does). It aborts the current attempt
   or connection and reconnects immediately; this is how a half-open connection on a dead network is
   noticed.
 - **`send(message)`**: phone to PC direction, thread-safe, one frame at a time. Returns `Sent`,
@@ -72,4 +109,18 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
 Since Android 10 (API 29, hence `minSdk` 29) apps in the background cannot read the clipboard, so
 phone to PC sync cannot watch it; it will use a Quick Settings tile and a share target that the user
 triggers explicitly (planned PR). Writing the clipboard is allowed without focus, so PC to phone sync
-needs no special permission; its foreground service (planned PR) only keeps the socket alive.
+needs no special permission; the foreground service only keeps the socket alive.
+
+## The app
+
+- **Foreground service type `specialUse`.** Sync holds one connection open for as long as the user wants,
+  possibly days. `dataSync` would be the usual choice, but Android 15 limits it to about 6 hours per 24 and
+  then requires the service to stop. `specialUse` has no such timeout; its justification is declared in the
+  manifest (`PROPERTY_SPECIAL_USE_FGS_SUBTYPE`), and Google Play would review it, which is irrelevant for a
+  sideloaded app. If the app is ever published on Play, revisit this.
+- **Permissions**: `INTERNET`, `ACCESS_NETWORK_STATE` (network-change callbacks), `FOREGROUND_SERVICE`,
+  `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS` (Android 13+, runtime).
+- **Process-wide seam**: `SyncHub` holds the running `SyncSession`; the tile and share target of the next PR
+  call `SyncHub.send(message)` (returns `NotConnected` when the service is off; blocking, so off the main
+  thread).
+- Clipboard content is never logged; debug logs carry only the kind and length of what was written.
