@@ -121,7 +121,7 @@ class ClipboardCodecTest {
 
     @Test
     fun `encode rejects a negative timestamp`() {
-        assertFailsWith<IllegalArgumentException> {
+        assertFailsWith<ProtocolException> {
             ClipboardCodec.encode(ClipboardMessage(ClipboardContent.Text("a"), -1, null))
         }
     }
@@ -267,5 +267,127 @@ class ClipboardCodecTest {
             """{"content":{"Html":{"html":"h","text":"t","extra":1}},"timestamp":3,"client_id":"c","v":2,"meta":{"a":[1]}}""",
         )
         assertEquals(ClipboardMessage(ClipboardContent.Html("h", "t"), 3, "c"), m)
+    }
+
+    // --- limits aligned with the server (u32 dimensions, u64 timestamp) ------------------------
+
+    @Test
+    fun `image dimensions use the full u32 range`() {
+        val m = ClipboardMessage(ClipboardContent.Image("x", 4_294_967_295L, 0), 1, null)
+        assertEquals(m, roundTrip(m))
+        val decoded = decodeJson("""{"content":{"Image":{"data":"x","width":4294967295,"height":2147483648}},"timestamp":1}""")
+        assertEquals(ClipboardContent.Image("x", 4_294_967_295L, 2_147_483_648L), decoded.content)
+    }
+
+    @Test
+    fun `image dimensions outside u32 are rejected on decode`() {
+        for (bad in listOf("4294967296", "-1", "1.0", "1e2", "\"1\"", "null", "[1]", "18446744073709551615")) {
+            assertFailsWith<ProtocolException>("width=$bad") {
+                decodeJson("""{"content":{"Image":{"data":"x","width":$bad,"height":1}},"timestamp":1}""")
+            }
+            assertFailsWith<ProtocolException>("height=$bad") {
+                decodeJson("""{"content":{"Image":{"data":"x","width":1,"height":$bad}},"timestamp":1}""")
+            }
+        }
+    }
+
+    @Test
+    fun `number forms serde rejects are rejected for the timestamp too`() {
+        for (bad in listOf("1e2", "1E2", "10e-1", "+1", "\"5\"", "null", "true", "[]", "{}", "1.0")) {
+            assertFailsWith<ProtocolException>("timestamp=$bad") {
+                decodeJson("""{"content":{"Text":"a"},"timestamp":$bad}""")
+            }
+        }
+    }
+
+    @Test
+    fun `encode rejects image dimensions outside u32 with ProtocolException`() {
+        for ((w, h) in listOf(-1L to 1L, 1L to -1L, 4_294_967_296L to 1L, 1L to 4_294_967_296L, Long.MAX_VALUE to 0L)) {
+            assertFailsWith<ProtocolException>("$w x $h") {
+                ClipboardCodec.encode(ClipboardMessage(ClipboardContent.Image("x", w, h), 1, null))
+            }
+        }
+    }
+
+    @Test
+    fun `writeMessage throws ProtocolException and writes nothing for an invalid or oversized message`() {
+        val out = ByteArrayOutputStream()
+        assertFailsWith<ProtocolException> {
+            ClipboardCodec.writeMessage(out, ClipboardMessage(ClipboardContent.Text("a"), -1, null))
+        }
+        assertFailsWith<ProtocolException> {
+            ClipboardCodec.writeMessage(out, ClipboardMessage(ClipboardContent.Text("a".repeat(10_000_000)), 1, null))
+        }
+        assertEquals(0, out.size())
+    }
+
+    // --- lone surrogates -----------------------------------------------------------------------
+
+    @Test
+    fun `unpaired surrogates are replaced by U+FFFD on encode, in every string`() {
+        val m = ClipboardMessage(ClipboardContent.Text("a\uD800b\uDC00c\uD83C\uDF89d\uD800"), 1, "id\uDFFF")
+        val body = ClipboardCodec.encodeBody(m).toString(Charsets.UTF_8)
+        assertEquals(
+            "{\"content\":{\"Text\":\"a\uFFFDb\uFFFDc\uD83C\uDF89d\uFFFD\"},\"timestamp\":1,\"client_id\":\"id\uFFFD\"}",
+            body,
+        )
+        val html = ClipboardCodec.encodeBody(ClipboardMessage(ClipboardContent.Html("\uD800", "\uDC00\uD800"), 1, null))
+        assertEquals(
+            "{\"content\":{\"Html\":{\"html\":\"\uFFFD\",\"text\":\"\uFFFD\uFFFD\"}},\"timestamp\":1,\"client_id\":null}",
+            html.toString(Charsets.UTF_8),
+        )
+        val image = ClipboardCodec.encodeBody(ClipboardMessage(ClipboardContent.Image("\uD800", 1, 1), 1, null))
+        assertTrue("\"data\":\"\uFFFD\"" in image.toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun `valid surrogate pairs survive encode untouched`() {
+        val m = ClipboardMessage(ClipboardContent.Text("\uD83C\uDF89\uD83C\uDF89"), 1, null)
+        assertEquals(m, roundTrip(m))
+    }
+
+    // --- content must hold exactly one variant -------------------------------------------------
+
+    @Test
+    fun `content must hold exactly one non-null variant and nothing else`() {
+        val bad = listOf(
+            """{"content":{},"timestamp":1}""",
+            """{"content":null,"timestamp":1}""",
+            """{"content":{"Text":null},"timestamp":1}""",
+            """{"content":{"Text":"a","Html":null},"timestamp":1}""",
+            """{"content":{"Text":"a","Text":"b"},"timestamp":1}""",
+            """{"content":{"Text":"a","Video":1},"timestamp":1}""",
+            """{"content":{"Text":"a","Image":{"data":"x","width":1,"height":1}},"timestamp":1}""",
+            """{"content":{"text":"a"},"timestamp":1}""",
+            """{"content":"Text","timestamp":1}""",
+            """{"content":["Text","a"],"timestamp":1}""",
+            """{"content":{"Text":["a"]},"timestamp":1}""",
+            """{"content":{"Image":"x"},"timestamp":1}""",
+            """{"content":{"Html":["x"]},"timestamp":1}""",
+        )
+        for (json in bad) assertFailsWith<ProtocolException>(json) { decodeJson(json) }
+    }
+
+    @Test
+    fun `trailing data after the object is rejected`() {
+        assertFailsWith<ProtocolException> { decodeJson("""{"content":{"Text":"a"},"timestamp":1} x""") }
+        assertFailsWith<ProtocolException> { decodeJson("""{"content":{"Text":"a"},"timestamp":1}{}""") }
+    }
+
+    @Test
+    fun `error messages do not echo the clipboard content`() {
+        val e = assertFailsWith<ProtocolException> { decodeJson("""{"content":{"Text":"secret-token-123"},"timestamp":"x"}""") }
+        assertTrue("secret-token-123" !in e.message.orEmpty(), e.message)
+    }
+
+    @Test
+    fun `documented leniencies of the decoder`() {
+        // Keep in sync with the KDoc of ClipboardCodec.decodeBody: serde rejects each of these.
+        assertEquals(2L, decodeJson("""{"content":{"Text":"a"},"timestamp":1,"timestamp":2}""").timestamp)
+        assertEquals(ClipboardContent.Text("a\tb"), decodeJson("{\"content\":{\"Text\":\"a\tb\"},\"timestamp\":1}").content)
+        assertEquals(ClipboardContent.Text("a\uD800"), decodeJson("""{"content":{"Text":"a\ud800"},"timestamp":1}""").content)
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"},"timestamp":01}""").timestamp)
+        assertEquals(0L, decodeJson("""{"content":{"Text":"a"},"timestamp":-0}""").timestamp)
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"},"timestamp":1,"x":[1,,2]}""").timestamp)
     }
 }

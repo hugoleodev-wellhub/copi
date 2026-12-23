@@ -7,23 +7,39 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.encoding.CompositeDecoder
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonIgnoreUnknownKeys
 import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** The frame or JSON body violates the copi wire protocol. */
+/** The frame or JSON body violates the copi wire protocol (or a message cannot be represented on the wire). */
 public class ProtocolException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /**
  * Wire format: `[4-byte big-endian length][JSON body]`, length in 1..=[MAX_FRAME_LENGTH].
  *
  * The JSON is serde's default externally-tagged enum encoding, which is not what
- * kotlinx.serialization does by default, so it is mapped by hand over a [JsonElement] tree:
+ * kotlinx.serialization does by default, so encoding is built by hand over a [JsonElement] tree and
+ * decoding goes through small typed DTOs (see [decodeBody]):
  * `{"content":{"Text":"hi"},"timestamp":1766400000,"client_id":null}`.
+ *
+ * Every failure a caller has to handle is an [IOException]: [ProtocolException] for anything wrong with
+ * the data (this codec's own checks), [EOFException] for a stream that ends mid-frame, and whatever
+ * the underlying stream itself throws.
  */
 public object ClipboardCodec {
     /** Same bound as `read_message` in the Rust server. */
@@ -31,7 +47,20 @@ public object ClipboardCodec {
 
     private const val U32_MAX = 0xFFFF_FFFFL
 
-    /** Frame [message]: length prefix followed by the JSON body. */
+    /** Default flags only, spelled out: no leniency (quoted numbers, comments, ...), no null coercion. */
+    private val json = Json {
+        ignoreUnknownKeys = false // the DTOs opt in individually; `content` must stay strict
+        coerceInputValues = false // `"text": null` must fail, not become ""
+        isLenient = false
+        explicitNulls = true
+    }
+
+    /**
+     * Frame [message]: length prefix followed by the JSON body.
+     *
+     * @throws ProtocolException the body would exceed [MAX_FRAME_LENGTH], or [message] has a value the wire
+     *   cannot carry (see [encodeBody])
+     */
     public fun encode(message: ClipboardMessage): ByteArray {
         val body = encodeBody(message)
         if (body.size > MAX_FRAME_LENGTH) {
@@ -40,6 +69,13 @@ public object ClipboardCodec {
         return ByteBuffer.allocate(4 + body.size).putInt(body.size).put(body).array()
     }
 
+    /**
+     * Write one frame and flush. The frame is built completely before the first byte is written, so a
+     * [ProtocolException] means nothing was written.
+     *
+     * @throws ProtocolException as [encode]
+     * @throws IOException raised by [output] itself
+     */
     public fun writeMessage(output: OutputStream, message: ClipboardMessage) {
         output.write(encode(message))
         output.flush()
@@ -50,6 +86,7 @@ public object ClipboardCodec {
      *
      * @throws EOFException the stream ended before the frame was complete
      * @throws ProtocolException the length is 0 or above [MAX_FRAME_LENGTH], or the body is not a valid message
+     * @throws IOException raised by [input] itself (e.g. a socket reset or timeout)
      */
     public fun readMessage(input: InputStream): ClipboardMessage {
         val prefix = readExactly(input, 4, "length prefix")
@@ -60,39 +97,94 @@ public object ClipboardCodec {
         return decodeBody(readExactly(input, length.toInt(), "message body"))
     }
 
-    /** JSON body only, without the length prefix. */
+    /**
+     * JSON body only, without the length prefix. Field order and escaping match `serde_json::to_vec`
+     * byte for byte (checked by the golden tests). Unpaired UTF-16 surrogates in any string cannot be
+     * represented in UTF-8: they are replaced by U+FFFD (serde cannot hold them in a Rust `String` either).
+     *
+     * @throws ProtocolException the timestamp is negative (Rust `u64`), or an image dimension is outside 0..=4294967295 (Rust `u32`)
+     */
     public fun encodeBody(message: ClipboardMessage): ByteArray {
-        require(message.timestamp >= 0) { "timestamp must be non-negative (u64 on the wire)" }
-        val json = buildJsonObject {
+        if (message.timestamp < 0) throw ProtocolException("timestamp must be non-negative (u64 on the wire)")
+        val root = buildJsonObject {
             put("content", contentToJson(message.content))
             put("timestamp", message.timestamp)
             put("client_id", message.clientId) // null -> JSON null, as serde does for Option::None
         }
-        return json.toString().toByteArray(Charsets.UTF_8)
+        return replaceLoneSurrogates(root.toString()).toByteArray(Charsets.UTF_8)
     }
 
-    /** Parse a JSON body (no length prefix). Unknown fields are ignored, as serde does. */
+    /**
+     * Parse a JSON body (no length prefix).
+     *
+     * Decoding is typed and streaming: fields this codec does not know (top level, inside `Image` and
+     * `Html`) are skipped without allocating anything for their contents, so a hostile peer cannot make a
+     * frame of at most [MAX_FRAME_LENGTH] bytes cost far more memory than its size. `content` itself is
+     * strict: it must contain exactly one of `Text`, `Image`, `Html`, and no other key.
+     *
+     * Compared with serde_json, this decoder is more lenient in some corners and never stricter, except
+     * where noted below:
+     * - a duplicate key outside `content` is accepted, the last value wins (serde rejects it);
+     * - the integer forms `01` and `-0` are accepted (serde rejects them); `+1`, `1.0`, `1e2`, a quoted
+     *   `"1"` and `null` are rejected, as in serde;
+     * - raw control characters inside strings are accepted, and so are lone-surrogate `\u` escapes (they
+     *   decode to a lone surrogate in the [String], serde rejects them);
+     * - the contents of a skipped (unknown) field are only checked for balanced brackets and
+     *   quotes, not as full JSON, and may nest arbitrarily deep (serde's limit is 128 levels). Skipping
+     *   uses no recursion, so depth cannot overflow the stack.
+     *
+     * Stricter than serde in exactly these ways (the values are not representable here):
+     * - `timestamp` above [Long.MAX_VALUE] is rejected (serde accepts up to `u64::MAX`, 2^64-1, a date
+     *   some 292 billion years away);
+     * - nothing else is known to be stricter. Image `width`/`height` accept the full `u32` range.
+     *
+     * Also rejected: invalid UTF-8, trailing data after the object, `null`/string/float where a number is
+     * expected, `null` for `text`, and a negative or out-of-range number.
+     *
+     * @throws ProtocolException for any invalid body; no other exception type escapes
+     */
     public fun decodeBody(body: ByteArray): ClipboardMessage {
-        val root = try {
-            Json.parseToJsonElement(strictUtf8(body))
-        } catch (e: IllegalArgumentException) { // SerializationException is an IllegalArgumentException
-            throw ProtocolException("Invalid JSON: ${e.message}", e)
+        val text = try {
+            strictUtf8(body)
         } catch (e: CharacterCodingException) {
             throw ProtocolException("Body is not valid UTF-8", e)
         }
-        val obj = root as? JsonObject ?: throw ProtocolException("Message must be a JSON object")
+        val dto = try {
+            json.decodeFromString(MessageDto.serializer(), text).also {
+                // kotlinx accepts quoted (`"1"`) and exponent (`1e2`) forms for a Long; serde and this
+                // codec's earlier tree decoder do not. A second pass over a body that already passed the
+                // first (so every numeric field is known to be a scalar) re-reads just those fields as raw
+                // JSON primitives, which is cheap and cannot be inflated, and checks their literal form.
+                requireIntegerLiterals(json.decodeFromString(NumericShape.serializer(), text))
+            }
+        } catch (e: IllegalArgumentException) { // SerializationException is an IllegalArgumentException
+            // First line only: later lines quote the input, which is clipboard data and must not reach logs.
+            throw ProtocolException("Invalid message: ${e.message?.lineSequence()?.first()}", e)
+        }
         return ClipboardMessage(
-            content = contentFromJson(obj.require("content")),
-            timestamp = timestampFrom(obj.require("timestamp")),
-            clientId = clientIdFrom(obj["client_id"]),
+            content = dto.content.value,
+            timestamp = if (dto.timestamp >= 0) dto.timestamp else throw ProtocolException("'timestamp' must be non-negative"),
+            clientId = dto.clientId,
         )
+    }
+
+    private fun requireIntegerLiterals(shape: NumericShape) {
+        val image = shape.content.image
+        val numbers = listOf("timestamp" to shape.timestamp) +
+            if (image != null) listOf("Image.width" to image.width, "Image.height" to image.height) else emptyList()
+        for ((name, number) in numbers) {
+            if (number is JsonNull || number.isString || number.content.toLongOrNull() == null) {
+                throw SerializationException("'$name' must be an integer literal")
+            }
+        }
     }
 
     private fun contentToJson(content: ClipboardContent): JsonElement = buildJsonObject {
         when (content) {
             is ClipboardContent.Text -> put("Text", content.text)
             is ClipboardContent.Image -> {
-                require(content.width >= 0 && content.height >= 0) { "image size must be non-negative" }
+                requireDimension(content.width, "Image.width")
+                requireDimension(content.height, "Image.height")
                 put("Image", buildJsonObject {
                     put("data", content.data)
                     put("width", content.width)
@@ -106,60 +198,96 @@ public object ClipboardCodec {
         }
     }
 
-    private fun contentFromJson(element: JsonElement): ClipboardContent {
-        val obj = element as? JsonObject ?: throw ProtocolException("'content' must be an object")
-        if (obj.size != 1) throw ProtocolException("'content' must have exactly one variant, found ${obj.keys}")
-        val (tag, value) = obj.entries.single()
-        return when (tag) {
-            "Text" -> ClipboardContent.Text(stringFrom(value, "Text"))
-            "Image" -> {
-                val image = value as? JsonObject ?: throw ProtocolException("'Image' must be an object")
-                ClipboardContent.Image(
-                    data = stringFrom(image.require("data"), "Image.data"),
-                    width = dimensionFrom(image.require("width"), "Image.width"),
-                    height = dimensionFrom(image.require("height"), "Image.height"),
-                )
+    private fun requireDimension(value: Long, name: String) {
+        if (value !in 0..U32_MAX) throw ProtocolException("'$name' must be between 0 and $U32_MAX, was $value")
+    }
+
+    /** Wire shape of a message. Unknown fields are skipped, never materialised. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonIgnoreUnknownKeys
+    @Serializable
+    private class MessageDto(
+        val content: WireContent,
+        val timestamp: Long,
+        @SerialName("client_id") val clientId: String? = null, // #[serde(default)] Option<String>
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonIgnoreUnknownKeys
+    @Serializable
+    private class ImageDto(val data: String, val width: Long, val height: Long)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonIgnoreUnknownKeys
+    @Serializable
+    private class HtmlDto(val html: String, val text: String = "") // #[serde(default)]; null is rejected
+
+    // Second-pass view of the numeric fields only; everything else is skipped. See decodeBody.
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonIgnoreUnknownKeys
+    @Serializable
+    private class NumericShape(val content: ContentShape, val timestamp: JsonPrimitive)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonIgnoreUnknownKeys
+    @Serializable
+    private class ContentShape(@SerialName("Image") val image: ImageShape? = null)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonIgnoreUnknownKeys
+    @Serializable
+    private class ImageShape(val width: JsonPrimitive, val height: JsonPrimitive)
+
+    /** Decoded `content`. See [WireContentSerializer]. */
+    @Serializable(with = WireContentSerializer::class)
+    private class WireContent(val value: ClipboardContent)
+
+    /**
+     * Externally-tagged enum: an object with exactly one key naming the variant. Unknown keys are not
+     * ignored here (this serializer's descriptor lacks the ignore-unknown-keys annotation), and a repeated
+     * or additional key is rejected, as serde does for an enum.
+     */
+    private object WireContentSerializer : KSerializer<WireContent> {
+        private const val TEXT = 0
+        private const val IMAGE = 1
+        private const val HTML = 2
+
+        override val descriptor: SerialDescriptor = buildClassSerialDescriptor("com.copi.protocol.WireContent") {
+            element("Text", String.serializer().descriptor, isOptional = true)
+            element("Image", ImageDto.serializer().descriptor, isOptional = true)
+            element("Html", HtmlDto.serializer().descriptor, isOptional = true)
+        }
+
+        override fun serialize(encoder: Encoder, value: WireContent): Unit =
+            throw SerializationException("WireContent is decode-only; encoding is built by hand")
+
+        override fun deserialize(decoder: Decoder): WireContent {
+            val reader = decoder.beginStructure(descriptor)
+            var content: ClipboardContent? = null
+            while (true) {
+                val index = reader.decodeElementIndex(descriptor)
+                if (index == CompositeDecoder.DECODE_DONE) break
+                if (content != null) throw SerializationException("'content' must have exactly one variant")
+                content = when (index) {
+                    TEXT -> ClipboardContent.Text(reader.decodeStringElement(descriptor, TEXT))
+                    IMAGE -> reader.decodeSerializableElement(descriptor, IMAGE, ImageDto.serializer()).let {
+                        checkDimension(it.width, "Image.width")
+                        checkDimension(it.height, "Image.height")
+                        ClipboardContent.Image(it.data, it.width, it.height)
+                    }
+                    HTML -> reader.decodeSerializableElement(descriptor, HTML, HtmlDto.serializer())
+                        .let { ClipboardContent.Html(it.html, it.text) }
+                    else -> throw SerializationException("Unexpected content index $index")
+                }
             }
-            "Html" -> {
-                val html = value as? JsonObject ?: throw ProtocolException("'Html' must be an object")
-                ClipboardContent.Html(
-                    html = stringFrom(html.require("html"), "Html.html"),
-                    text = html["text"]?.let { stringFrom(it, "Html.text") } ?: "", // #[serde(default)]
-                )
-            }
-            else -> throw ProtocolException("Unknown content variant: $tag")
+            reader.endStructure(descriptor)
+            return WireContent(content ?: throw SerializationException("'content' must have exactly one variant, found none"))
+        }
+
+        private fun checkDimension(value: Long, name: String) {
+            if (value !in 0..U32_MAX) throw SerializationException("'$name' must be between 0 and $U32_MAX")
         }
     }
-
-    private fun timestampFrom(element: JsonElement): Long =
-        integerFrom(element, "timestamp") ?: throw ProtocolException("'timestamp' must be a non-negative integer")
-
-    private fun dimensionFrom(element: JsonElement, name: String): Int =
-        integerFrom(element, name)?.takeIf { it <= Int.MAX_VALUE }?.toInt()
-            ?: throw ProtocolException("'$name' must be an integer between 0 and ${Int.MAX_VALUE}")
-
-    private fun clientIdFrom(element: JsonElement?): String? = when (element) {
-        null, JsonNull -> null // #[serde(default)] Option<String>
-        else -> stringFrom(element, "client_id")
-    }
-
-    /** A JSON number without fraction or exponent that fits a non-negative [Long]; otherwise null. */
-    private fun integerFrom(element: JsonElement, name: String): Long? {
-        val primitive = element as? JsonPrimitive ?: throw ProtocolException("'$name' must be a number")
-        if (primitive.isString || primitive is JsonNull) throw ProtocolException("'$name' must be a number")
-        return primitive.content.toLongOrNull()?.takeIf { it >= 0 }
-    }
-
-    private fun stringFrom(element: JsonElement, name: String): String {
-        val primitive = element as? JsonPrimitive
-        if (primitive == null || primitive is JsonNull || !primitive.isString) {
-            throw ProtocolException("'$name' must be a string")
-        }
-        return primitive.content
-    }
-
-    private fun JsonObject.require(key: String): JsonElement =
-        this[key] ?: throw ProtocolException("Missing field '$key'")
 
     /** serde_json rejects invalid UTF-8; [String]'s constructor would silently substitute U+FFFD. */
     private fun strictUtf8(bytes: ByteArray): String =
@@ -168,6 +296,28 @@ public object ClipboardCodec {
             .onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(ByteBuffer.wrap(bytes))
             .toString()
+
+    /** `toByteArray(UTF_8)` would turn an unpaired surrogate into `?` silently; make U+FFFD the deliberate choice. */
+    private fun replaceLoneSurrogates(text: String): String {
+        var out: StringBuilder? = null // allocated only when something has to change
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+                out?.append(c)?.append(text[i + 1])
+                i += 2
+                continue
+            }
+            if (c.isSurrogate()) {
+                if (out == null) out = StringBuilder(text.length).append(text, 0, i)
+                out.append('\uFFFD')
+            } else {
+                out?.append(c)
+            }
+            i++
+        }
+        return out?.toString() ?: text
+    }
 
     /** Loops over partial reads; EOF anywhere before [length] bytes is an [EOFException]. */
     private fun readExactly(input: InputStream, length: Int, what: String): ByteArray {
