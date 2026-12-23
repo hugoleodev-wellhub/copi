@@ -29,6 +29,10 @@
         <item quantity="one">%1$d image ignored: images not supported yet</item>
         <item quantity="other">%1$d images ignored: images not supported yet</item>
     </plurals>
+    <plurals name="status_write_failures">
+        <item quantity="one">%1$d clip couldn\'t be copied (too large?)</item>
+        <item quantity="other">%1$d clips couldn\'t be copied (too large?)</item>
+    </plurals>
     <string name="status_failure_address">Stopped: the saved server address is not valid</string>
     <string name="status_failure_start">Could not start sync: Android did not allow a foreground service right now. Open the app and tap Start.</string>
 

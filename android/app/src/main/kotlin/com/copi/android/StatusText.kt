@@ -26,7 +26,7 @@ internal object StatusText {
         SyncState.Stopped -> context.getString(R.string.status_stopped)
     }
 
-    /** The main screen's status line: the state, or why nothing runs, plus the images counter. */
+    /** The main screen's status line: the state, or why nothing runs, plus the images and failed-write counters. */
     fun screen(context: Context, status: SyncHub.Status): String {
         val first = when {
             status.running -> state(context, status.state)
@@ -34,10 +34,13 @@ internal object StatusText {
             status.failure == SyncHub.Failure.START_NOT_ALLOWED -> context.getString(R.string.status_failure_start)
             else -> context.getString(R.string.status_not_running)
         }
-        return if (status.imagesIgnored > 0) {
-            first + "\n" + context.resources.getQuantityString(R.plurals.status_images_ignored, status.imagesIgnored, status.imagesIgnored)
-        } else {
-            first
+        val lines = mutableListOf(first)
+        if (status.imagesIgnored > 0) {
+            lines += context.resources.getQuantityString(R.plurals.status_images_ignored, status.imagesIgnored, status.imagesIgnored)
         }
+        if (status.writeFailures > 0) {
+            lines += context.resources.getQuantityString(R.plurals.status_write_failures, status.writeFailures, status.writeFailures)
+        }
+        return lines.joinToString("\n")
     }
 }

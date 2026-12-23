@@ -25,6 +25,8 @@ internal object SyncHub {
         val running: Boolean = false,
         val state: SyncState? = null,
         val imagesIgnored: Int = 0,
+        /** Clips received but not written because the system refused them (typically too large). */
+        val writeFailures: Int = 0,
         val failure: Failure? = null,
     )
 

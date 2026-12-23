@@ -65,6 +65,7 @@ class SyncService : Service() {
     private var closed = false
     private var stateText = ""
     private var imagesIgnored = 0
+    private var writeFailures = 0
     private val clipWrites = LatestWins<ClipWrite>(execute = { main.post(it) }, consume = ::writeClipboard)
     private var sawInitialNetwork = false
     private var lastAvailableNudge = NEVER
@@ -154,7 +155,7 @@ class SyncService : Service() {
             // stop() joins the worker for up to two seconds (a DNS lookup cannot be interrupted); keep that off the main thread.
             Thread({ sync.stop() }, "copi-stop").start()
         }
-        SyncHub.update { it.copy(running = false, state = null, imagesIgnored = 0) }
+        SyncHub.update { it.copy(running = false, state = null, imagesIgnored = 0, writeFailures = 0) }
     }
 
     // --- foreground + notification -------------------------------------------------------------------
@@ -286,6 +287,8 @@ class SyncService : Service() {
         } catch (e: RuntimeException) {
             // e.g. TransactionTooLargeException for a very large clip. Class only: never the content.
             Log.w(TAG, "clipboard write failed: $kind, ${e.javaClass.simpleName}")
+            writeFailures++
+            SyncHub.update { it.copy(writeFailures = writeFailures) }
         }
     }
 
