@@ -10,7 +10,7 @@ share target (phone to PC) land in a follow-up PR.
 | Module | What it is |
 | --- | --- |
 | `:protocol` | Pure Kotlin/JVM library (no Android dependencies): `ClipboardMessage`, `ClipboardContent`, and `ClipboardCodec` (framing + JSON). Tested with plain JUnit. |
-| `:sync` | Pure Kotlin/JVM library (plain threads, no coroutines, no Android dependencies, depends on `:protocol`): `SyncSession`, a self-reconnecting connection to the server, plus `Backoff`, `ClientId`, `Endpoint` (parsing the address the user types) and `ClipWrite` (what a received message becomes on the clipboard). Tested against a fake server on loopback sockets. |
+| `:sync` | Pure Kotlin/JVM library (plain threads, no coroutines, no Android dependencies, depends on `:protocol`): `SyncSession`, a self-reconnecting connection to the server, plus `Backoff`, `ClientId`, `Endpoint` (parsing the address the user types), `ClipWrite` (what a received message becomes on the clipboard) and `LatestWins` (latest-value-wins hand-off to the main thread). Tested against a fake server on loopback sockets. |
 | `:app` | Android application (`com.copi.android`, minSdk 29, compileSdk/targetSdk 36): `SyncService` (foreground service), `MainActivity` (settings and status). Plain Android framework views, no AndroidX or other third-party dependencies; depends on `:sync`. |
 
 ## Build and test
@@ -32,8 +32,18 @@ ANDROID_HOME=~/Library/Android/sdk \
 Install the debug build on a phone (USB debugging on, or an emulator) with `./gradlew installDebug`, or open
 the `android/` directory in Android Studio and run the `app` configuration.
 
-1. Run the copi server on your PC so that the phone can reach it, e.g. `copi server --addr 0.0.0.0:9527`
-   (or with `--relay-only`). With Tailscale, use the PC's Tailscale IP (`100.x.y.z`) or MagicDNS name.
+1. Run the copi server on your PC, bound to its Tailscale address so that only your tailnet can reach it:
+
+   ```sh
+   copi server --addr "$(tailscale ip -4):9527"     # add --relay-only on a headless machine
+   ```
+
+   `tailscale ip -4` prints the PC's own Tailscale IPv4 address (`100.x.y.z`). **Do not use the default
+   `--addr`**: `copi server` listens on `0.0.0.0:9527`, i.e. on every network interface, and the protocol has
+   no authentication, so anyone on the same Wi-Fi/LAN could read everything you copy and put clips on every
+   connected client's clipboard. The trade-off of binding to the Tailscale address: the server fails to start
+   if Tailscale is not up yet (when it runs as a LaunchAgent or service at login, make it retry or start it
+   after Tailscale). On the phone use that same IP, or the PC's MagicDNS name, as the server address.
 2. Open the app, enter `host` or `host:port` in the server field (port 9527 if you leave it out, IPv6 as
    `[addr]:port`) and tap **Start**. On Android 13+ the app asks to show notifications; if you say no, sync
    still runs but its notification (status and Stop button) is hidden, and the app says so.
@@ -50,13 +60,22 @@ Things to know:
 - **Not encrypted.** The protocol is plain TCP with no authentication, like the rest of copi. Use it only over
   Tailscale or another private network, and never expose the server port to the internet.
 - **Clipboard limits.** Android 10+ lets apps write the clipboard from the background but not read it (see
-  below), which is why this direction needs no special permission.
+  below), which is why this direction needs no special permission. The size of a clip you can write is not
+  documented and depends on the device: the system passes it through an IPC call (Binder) with a limited
+  buffer, so a large text (around a megabyte, sometimes less) can be refused. The app then keeps running and
+  the status line says "N clips couldn't be copied (too large?)"; the count resets when sync stops. Clips are
+  also coalesced: if several arrive while the phone is busy, only the newest is written. Frames close to the
+  protocol's 10 MB maximum can also exceed a small device's memory; the connection is then dropped
+  ("frame too large for this device") and re-opened.
 - **It keeps reconnecting.** The service never gives up while it runs: a dead server, a lost network or a
   half-open connection is retried with a growing delay (1 s up to 60 s), and a change of network triggers an
   immediate retry.
-- **Battery / Doze.** The app does not ask for a battery-optimisation exemption. A foreground service is
-  exempt from most background limits, but some vendors' battery savers still kill it; if the connection keeps
-  dying, exempt Copi in the system's battery settings.
+- **Battery / Doze.** The app does not ask for a battery-optimisation exemption, and deep Doze and long
+  screen-off periods have not been tested. Expect clips to sometimes arrive late while the screen is off, and
+  some vendors' battery savers kill foreground services outright; if the connection keeps dying, exempt Copi in
+  the system's battery settings. There are no heartbeats: a connection that sits idle behind a NAT other than
+  Tailscale's can go stale without either side noticing, and the app relies on network-change events to
+  reconnect, so after a long idle period the first clips may be lost until it does.
 - **If Android kills the service** (low memory, a vendor battery saver, a force stop) it is not restarted by
   itself: Android 12+ forbids starting a foreground service from the background, so the service is
   deliberately not sticky. Open the app and tap Start again.
@@ -88,8 +107,13 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
 - **Connecting**: host resolved on every attempt (Tailscale IP or MagicDNS name, a failed lookup is never
   cached), 10 s connect timeout, `TCP_NODELAY` and keep-alive on.
 - **Timeouts**: waiting for a frame has no timeout (an idle server sends nothing, there are no
-  heartbeats). Once the first byte of a frame arrives, the whole frame must arrive within 30 s, otherwise
-  the connection is dropped, so a stalled peer cannot pin a buffer of up to 10 MB.
+  heartbeats). Once the first byte of a frame arrives, the whole frame must arrive within 30 s plus 1 s per
+  64,000 bytes it announces (`SyncConfig.frameTimeoutMs` and `frameBytesPerSecond`; a 10 MB frame gets about
+  186 s, so big images survive a slow link), otherwise the connection is dropped, so a stalled peer cannot
+  pin a buffer of up to 10 MB. The deadline is for the whole frame, so a slow trickle cannot stretch it.
+- **Memory**: a frame the heap cannot hold (`OutOfMemoryError` while reading or decoding it) drops the
+  connection with the reason `frame too large for this device`, and the session reconnects. No other `Error`
+  is caught.
 - **Reconnecting**: never gives up until `stop()`. Delay 1 s, doubling up to 60 s, shortened by up to
   20% of random jitter. It restarts at 1 s after a connection that lasted 10 s or more, after any frame
   received, and after `nudge()`. EOF, I/O errors and decode errors (`ProtocolException`: the stream may be
@@ -99,8 +123,11 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   noticed.
 - **`send(message)`**: phone to PC direction, thread-safe, one frame at a time. Returns `Sent`,
   `NotConnected` (nothing is queued) or `Failed`. It has no write timeout, so call it off the UI thread.
-- **`stop()`**: idempotent, closes the socket, returns promptly, delivers `Stopped` exactly once and
-  nothing after it.
+- **`stop()`**: idempotent, closes the socket, then waits up to 2 s for the worker thread (a DNS lookup
+  cannot be interrupted, so it may still be finishing; the thread is a daemon and exits when it returns),
+  delivers `Stopped` exactly once and nothing after it. Call it off the main thread, as the app does.
+- **`LatestWins`**: a small thread-safe hand-off that keeps only the newest value and schedules at most one
+  drain at a time, used by the app so a burst of clips never queues up on the main thread.
 - **Privacy**: clipboard content only reaches `onMessage`. States, results and logs carry exception
   types and fixed text only.
 
