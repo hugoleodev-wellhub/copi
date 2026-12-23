@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Copi</string>
-    <string name="placeholder_label">Copi Android client (placeholder)</string>
+    <string name="placeholder_label">Copi Android client (placeholder)\nProtocol frame limit: %1$d</string>
 </resources>
