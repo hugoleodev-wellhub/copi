@@ -4,6 +4,7 @@ import java.io.IOException
 import java.util.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.fail
@@ -16,6 +17,10 @@ import kotlin.test.fail
  * The `:protocol` test task runs with a 256 MB heap, see `build.gradle.kts`.
  */
 class ClipboardCodecRobustnessTest {
+    private companion object {
+        const val SENTINEL = "SECRETSENTINEL"
+    }
+
     private val validPrefix = """{"content":{"Text":"a"},"timestamp":1,"""
 
     private fun decode(json: String): ClipboardMessage = ClipboardCodec.decodeBody(json.toByteArray(Charsets.UTF_8))
@@ -30,7 +35,8 @@ class ClipboardCodecRobustnessTest {
 
     @Test
     fun `balanced deep nesting in an unknown field does not overflow the stack`() {
-        // serde_json would reject this (recursion limit 128); we only require a clean outcome.
+        // Not checked against serde_json's behaviour for skipped fields here; we only require a clean
+        // outcome: either it decodes (skipping uses no recursion) or it is a ProtocolException.
         val json = validPrefix + "\"x\":" + "[".repeat(100_000) + "]".repeat(100_000) + "}"
         val outcome = runCatching { decode(json) }
         outcome.exceptionOrNull()?.let { assertIs<ProtocolException>(it) }
@@ -147,6 +153,12 @@ class ClipboardCodecRobustnessTest {
             ClipboardCodec.decodeBody(body)
         } catch (e: IOException) {
             assertIs<ProtocolException>(e, label)
+            // The seeds below carry this sentinel in every kind of value: no failure may echo it, in the
+            // message or in a cause chain (which `Throwable.printStackTrace` would print as "Caused by:").
+            assertEquals(null, e.cause, "$label: cause")
+            for (text in listOf(e.message.orEmpty(), e.toString(), e.stackTraceToString())) {
+                assertFalse(SENTINEL in text, "$label: leaked the sentinel in: $text")
+            }
         } catch (t: Throwable) {
             fail("$label threw ${t::class.qualifiedName}: ${t.message}")
         }
@@ -180,11 +192,14 @@ class ClipboardCodecRobustnessTest {
     @Test
     fun `random mutations of valid bodies never throw anything but ProtocolException`() {
         val seeds = listOf(
-            ClipboardMessage(ClipboardContent.Text("h\u00e9llo \"q\" \\ \uD83C\uDF89"), 1766400000, "android-1"),
-            ClipboardMessage(ClipboardContent.Image("iVBORw0KGgo=", 640, 480), 1, null),
-            ClipboardMessage(ClipboardContent.Html("<b>x</b>", "x"), 2, ""),
+            ClipboardMessage(ClipboardContent.Text("h\u00e9llo \"q\" \\ \uD83C\uDF89 $SENTINEL"), 1766400000, "android-1"),
+            ClipboardMessage(ClipboardContent.Image("iVBORw0KGgo=$SENTINEL", 640, 480), 1, null),
+            ClipboardMessage(ClipboardContent.Html("<b>$SENTINEL</b>", "x$SENTINEL"), 2, SENTINEL),
         ).map { ClipboardCodec.encodeBody(it) } +
-            listOf("""{"content":{"Text":"a","x":[1,{"y":null}]},"timestamp":3,"z":{"k":[[]]},"client_id":"c"}""".toByteArray())
+            listOf(
+                """{"content":{"Text":"a","x":[1,{"y":null}]},"timestamp":3,"z":{"k":[[]]},"client_id":"c"}""".toByteArray(),
+                """{"content":{"Text":"a"},"timestamp":3,"$SENTINEL":[1,{"$SENTINEL":"$SENTINEL"}],"client_id":"$SENTINEL"}""".toByteArray(),
+            )
         val random = Random(42)
         repeat(30_000) { iteration ->
             val original = seeds[random.nextInt(seeds.size)]

@@ -9,6 +9,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.MissingFieldException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -26,8 +27,15 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** The frame or JSON body violates the copi wire protocol (or a message cannot be represented on the wire). */
-public class ProtocolException(message: String, cause: Throwable? = null) : IOException(message, cause)
+/**
+ * The frame or JSON body violates the copi wire protocol (or a message cannot be represented on the wire).
+ *
+ * Clipboard data must never reach a log through this exception, so it has no `cause` and its message is
+ * built only from fixed text, names of known protocol fields and numbers (sizes, limits), never from
+ * anything the peer sent: not the parser's own message (it quotes the input and echoes unknown key
+ * names), not a value, not a key.
+ */
+public class ProtocolException(message: String) : IOException(message)
 
 /**
  * Wire format: `[4-byte big-endian length][JSON body]`, length in 1..=[MAX_FRAME_LENGTH].
@@ -124,14 +132,19 @@ public object ClipboardCodec {
      *
      * Compared with serde_json, this decoder is more lenient in some corners and never stricter, except
      * where noted below:
-     * - a duplicate key outside `content` is accepted, the last value wins (serde rejects it);
+     * - a duplicate key is accepted, the last value wins (serde rejects it), at the top level, inside
+     *   `Image` and `Html`, and for a repeated top-level `content`. Only a repeated variant key inside
+     *   `content` (`{"Text":"a","Text":"b"}`) is rejected, like any second or unknown key there;
+     * - a missing comma between object members (`{"a":1 "b":2}`) is accepted at every object level (top
+     *   level, `Image`, `Html`, and inside skipped objects), serde rejects it;
      * - the integer forms `01` and `-0` are accepted (serde rejects them); `+1`, `1.0`, `1e2`, a quoted
      *   `"1"` and `null` are rejected, as in serde;
      * - raw control characters inside strings are accepted, and so are lone-surrogate `\u` escapes (they
      *   decode to a lone surrogate in the [String], serde rejects them);
      * - the contents of a skipped (unknown) field are only checked for balanced brackets and
-     *   quotes, not as full JSON, and may nest arbitrarily deep (serde's limit is 128 levels). Skipping
-     *   uses no recursion, so depth cannot overflow the stack.
+     *   quotes, not as full JSON, and may nest arbitrarily deep. Skipping uses no recursion, so depth
+     *   cannot overflow the stack. (serde_json's behaviour for deeply nested skipped values is not
+     *   claimed here.)
      *
      * Stricter than serde in exactly these ways (the values are not representable here):
      * - `timestamp` above [Long.MAX_VALUE] is rejected (serde accepts up to `u64::MAX`, 2^64-1, a date
@@ -141,13 +154,15 @@ public object ClipboardCodec {
      * Also rejected: invalid UTF-8, trailing data after the object, `null`/string/float where a number is
      * expected, `null` for `text`, and a negative or out-of-range number.
      *
-     * @throws ProtocolException for any invalid body; no other exception type escapes
+     * @throws ProtocolException for any invalid body; no other exception type escapes. Its message names
+     *   the broken rule or known field and never quotes the input, and it has no cause (see
+     *   [ProtocolException]).
      */
     public fun decodeBody(body: ByteArray): ClipboardMessage {
         val text = try {
             strictUtf8(body)
         } catch (e: CharacterCodingException) {
-            throw ProtocolException("Body is not valid UTF-8", e)
+            throw ProtocolException("Body is not valid UTF-8") // no cause: its message is not ours to vouch for
         }
         val dto = try {
             json.decodeFromString(MessageDto.serializer(), text).also {
@@ -158,8 +173,10 @@ public object ClipboardCodec {
                 requireIntegerLiterals(json.decodeFromString(NumericShape.serializer(), text))
             }
         } catch (e: IllegalArgumentException) { // SerializationException is an IllegalArgumentException
-            // First line only: later lines quote the input, which is clipboard data and must not reach logs.
-            throw ProtocolException("Invalid message: ${e.message?.lineSequence()?.first()}", e)
+            // kotlinx messages quote the whole input (line 2 is `JSON input: <frame>`) and echo unknown keys,
+            // i.e. clipboard data, and so would a `cause`: neither is used. Only our own rejections, whose
+            // text is fixed, and the names of missing protocol fields are passed on.
+            throw ProtocolException(describe(e))
         }
         return ClipboardMessage(
             content = dto.content.value,
@@ -168,13 +185,24 @@ public object ClipboardCodec {
         )
     }
 
+    /** Message for a failed decode. Built from [Rejection]s and field names of this protocol only, see [ProtocolException]. */
+    @OptIn(ExperimentalSerializationApi::class) // MissingFieldException.missingFields
+    private fun describe(e: IllegalArgumentException): String = when (e) {
+        is Rejection -> "Invalid message: ${e.message}"
+        is MissingFieldException -> "Invalid message: missing required field(s) ${e.missingFields.joinToString(", ") { "'$it'" }}"
+        else -> "Invalid message: malformed JSON, trailing data, wrong type for a field, unknown key in 'content', or number out of range"
+    }
+
+    /** A rule of this codec was broken. The message is fixed text plus known field names and numbers, never input. */
+    private class Rejection(message: String) : SerializationException(message)
+
     private fun requireIntegerLiterals(shape: NumericShape) {
         val image = shape.content.image
         val numbers = listOf("timestamp" to shape.timestamp) +
             if (image != null) listOf("Image.width" to image.width, "Image.height" to image.height) else emptyList()
         for ((name, number) in numbers) {
             if (number is JsonNull || number.isString || number.content.toLongOrNull() == null) {
-                throw SerializationException("'$name' must be an integer literal")
+                throw Rejection("field '$name' must be an integer literal")
             }
         }
     }
@@ -267,7 +295,7 @@ public object ClipboardCodec {
             while (true) {
                 val index = reader.decodeElementIndex(descriptor)
                 if (index == CompositeDecoder.DECODE_DONE) break
-                if (content != null) throw SerializationException("'content' must have exactly one variant")
+                if (content != null) throw Rejection("'content' must have exactly one variant")
                 content = when (index) {
                     TEXT -> ClipboardContent.Text(reader.decodeStringElement(descriptor, TEXT))
                     IMAGE -> reader.decodeSerializableElement(descriptor, IMAGE, ImageDto.serializer()).let {
@@ -277,15 +305,15 @@ public object ClipboardCodec {
                     }
                     HTML -> reader.decodeSerializableElement(descriptor, HTML, HtmlDto.serializer())
                         .let { ClipboardContent.Html(it.html, it.text) }
-                    else -> throw SerializationException("Unexpected content index $index")
+                    else -> throw Rejection("unexpected content element index $index")
                 }
             }
             reader.endStructure(descriptor)
-            return WireContent(content ?: throw SerializationException("'content' must have exactly one variant, found none"))
+            return WireContent(content ?: throw Rejection("'content' must have exactly one variant, found none"))
         }
 
         private fun checkDimension(value: Long, name: String) {
-            if (value !in 0..U32_MAX) throw SerializationException("'$name' must be between 0 and $U32_MAX")
+            if (value !in 0..U32_MAX) throw Rejection("field '$name' must be between 0 and $U32_MAX")
         }
     }
 
