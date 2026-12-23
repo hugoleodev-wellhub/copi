@@ -18,7 +18,7 @@ public enum class SendOutcome {
     /** The clipboard holds something that is not text (an image, a file). */
     NOT_TEXT,
 
-    /** Longer than a frame can ever be (see [ClipboardCodec.MAX_FRAME_LENGTH]). */
+    /** Too large for a frame (see [ClipboardCodec.MAX_FRAME_LENGTH]), by char count or once encoded. */
     TOO_LARGE,
 
     /** The message could not be framed, or the write or the system failed. */
@@ -32,7 +32,8 @@ public object SendPolicy {
      * show. Null and blank text are [SendOutcome.EMPTY]. Text longer than the protocol's frame limit, counted in
      * UTF-16 chars, is [SendOutcome.TOO_LARGE]: every char takes at least one byte on the wire, so it can never
      * fit (the codec rejects it too, but this check does not need the text to be copied first). Text within that
-     * limit can still be rejected later for being too large once encoded; that comes back as [SendOutcome.FAILED].
+     * limit can still be too large once encoded (a euro sign takes three bytes); the session reports that as
+     * [SendResult.TooLarge], which is [SendOutcome.TOO_LARGE] as well.
      */
     public fun precheck(text: CharSequence?): SendOutcome? = when {
         text == null || text.isBlank() -> SendOutcome.EMPTY
@@ -44,6 +45,7 @@ public object SendPolicy {
     public fun outcome(result: SendResult): SendOutcome = when (result) {
         SendResult.Sent -> SendOutcome.SENT
         SendResult.NotConnected -> SendOutcome.NOT_CONNECTED
+        SendResult.TooLarge -> SendOutcome.TOO_LARGE
         is SendResult.Failed -> SendOutcome.FAILED
     }
 }

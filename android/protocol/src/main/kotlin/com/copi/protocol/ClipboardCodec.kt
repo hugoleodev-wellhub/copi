@@ -35,7 +35,14 @@ import kotlinx.serialization.json.put
  * anything the peer sent: not the parser's own message (it quotes the input and echoes unknown key
  * names), not a value, not a key.
  */
-public class ProtocolException(message: String) : IOException(message)
+public open class ProtocolException(message: String) : IOException(message)
+
+/**
+ * A message that cannot be sent because its body would exceed [ClipboardCodec.MAX_FRAME_LENGTH]. A
+ * [ProtocolException] of its own so that a sender can tell "too large" (nothing the user can retry) from the
+ * other reasons a message cannot be framed. Same rules for the message: fixed text and numbers only.
+ */
+public class MessageTooLargeException(message: String) : ProtocolException(message)
 
 /**
  * Wire format: `[4-byte big-endian length][JSON body]`, length in 1..=[MAX_FRAME_LENGTH].
@@ -66,13 +73,13 @@ public object ClipboardCodec {
     /**
      * Frame [message]: length prefix followed by the JSON body.
      *
-     * @throws ProtocolException the body would exceed [MAX_FRAME_LENGTH], or [message] has a value the wire
-     *   cannot carry (see [encodeBody])
+     * @throws MessageTooLargeException the body would exceed [MAX_FRAME_LENGTH]
+     * @throws ProtocolException [message] has a value the wire cannot carry (see [encodeBody])
      */
     public fun encode(message: ClipboardMessage): ByteArray {
         val body = encodeBody(message)
         if (body.size > MAX_FRAME_LENGTH) {
-            throw ProtocolException("Message body is ${body.size} bytes, max is $MAX_FRAME_LENGTH")
+            throw MessageTooLargeException("Message body is ${body.size} bytes, max is $MAX_FRAME_LENGTH")
         }
         return ByteBuffer.allocate(4 + body.size).putInt(body.size).put(body).array()
     }
@@ -115,15 +122,15 @@ public object ClipboardCodec {
      * and is rejected without allocating the JSON tree or its UTF-8 copy (a huge share would otherwise run
      * the process out of memory instead of failing cleanly).
      *
-     * @throws ProtocolException the timestamp is negative (Rust `u64`), an image dimension is outside 0..=4294967295 (Rust `u32`),
-     *   or the strings of [message] are already longer than [MAX_FRAME_LENGTH] chars
+     * @throws MessageTooLargeException the strings of [message] are already longer than [MAX_FRAME_LENGTH] chars
+     * @throws ProtocolException the timestamp is negative (Rust `u64`) or an image dimension is outside 0..=4294967295 (Rust `u32`)
      */
     public fun encodeBody(message: ClipboardMessage): ByteArray {
         if (message.timestamp < 0) throw ProtocolException("timestamp must be non-negative (u64 on the wire)")
         val chars = payloadChars(message)
         if (chars > MAX_FRAME_LENGTH) {
             // A lower bound only (escaping and multi-byte chars make the real body bigger); fixed text and numbers.
-            throw ProtocolException("Message body is at least $chars bytes, max is $MAX_FRAME_LENGTH")
+            throw MessageTooLargeException("Message body is at least $chars bytes, max is $MAX_FRAME_LENGTH")
         }
         val root = buildJsonObject {
             put("content", contentToJson(message.content))

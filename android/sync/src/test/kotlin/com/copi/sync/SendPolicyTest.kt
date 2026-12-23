@@ -50,6 +50,7 @@ class SendPolicyTest {
         val table = listOf(
             SendResult.Sent to SendOutcome.SENT,
             SendResult.NotConnected to SendOutcome.NOT_CONNECTED,
+            SendResult.TooLarge to SendOutcome.TOO_LARGE,
             SendResult.Failed("write failed: SocketException") to SendOutcome.FAILED,
             SendResult.Failed("") to SendOutcome.FAILED,
         )

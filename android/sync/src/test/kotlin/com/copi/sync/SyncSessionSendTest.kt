@@ -78,12 +78,36 @@ class SyncSessionSendTest : SessionFixture() {
         session.start()
         val conn = server.awaitConnection()
         recorder.awaitState<SyncState.Connected>()
-        val result = session.send(text("y".repeat(10_000_001)))
-        assertIs<SendResult.Failed>(result)
-        assertTrue(!result.reason.contains("yyyy"))
+        assertEquals(SendResult.TooLarge, session.send(text("y".repeat(10_000_001))))
         assertEquals(SendResult.Sent, session.send(text("small")))
         assertEquals(text("small"), conn.receive())
         assertTrue(recorder.history.none { it is SyncState.Disconnected })
+    }
+
+    @Test
+    fun `a text under the char limit whose UTF-8 is over it is TooLarge and the connection survives`() {
+        val session = session()
+        session.start()
+        val conn = server.awaitConnection()
+        recorder.awaitState<SyncState.Connected>()
+        // 4 million euro signs: 4 million chars, so SendPolicy.precheck lets it through, but 12 MB as UTF-8.
+        val euros = "\u20AC".repeat(4_000_000)
+        assertEquals(null, SendPolicy.precheck(euros))
+        val result = session.send(text(euros))
+        assertEquals(SendResult.TooLarge, result)
+        assertEquals(SendOutcome.TOO_LARGE, SendPolicy.outcome(result))
+        assertEquals(SendResult.Sent, session.send(text("next one")))
+        assertEquals(text("next one"), conn.receive()) // nothing of the rejected frame was written before it
+        assertTrue(recorder.history.none { it is SyncState.Disconnected })
+    }
+
+    @Test
+    fun `a message that cannot be framed for another reason is Failed, not TooLarge`() {
+        val session = session()
+        session.start()
+        server.awaitConnection()
+        recorder.awaitState<SyncState.Connected>()
+        assertIs<SendResult.Failed>(session.send(text("x", timestamp = -1)))
     }
 
     @Test

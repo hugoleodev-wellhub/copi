@@ -18,7 +18,7 @@ class ClipboardCodecSizeTest {
 
     private fun assertRejectedCleanly(message: ClipboardMessage) {
         for (attempt in listOf<() -> Unit>({ ClipboardCodec.encodeBody(message) }, { ClipboardCodec.encode(message) })) {
-            val e = assertFailsWith<ProtocolException> { attempt() }
+            val e = assertFailsWith<MessageTooLargeException> { attempt() }
             assertNull(e.cause, "the error must not carry a cause")
             assertFalse(e.message!!.contains(sentinel), "the error must not quote the content")
             assertFalse(e.message!!.contains("aaaa"), "the error must not quote the content")
@@ -52,16 +52,17 @@ class ClipboardCodecSizeTest {
 
     @Test
     fun `the error reports a lower bound made of numbers only`() {
-        val e = assertFailsWith<ProtocolException> {
+        val e = assertFailsWith<MessageTooLargeException> {
             ClipboardCodec.encodeBody(ClipboardMessage(ClipboardContent.Text("a".repeat(max + 5)), 1, null))
         }
         assertEquals("Message body is at least ${max + 5} bytes, max is $max", e.message)
     }
 
     @Test
-    fun `the length check does not overflow when the strings add up past Int MAX_VALUE`() {
-        // Two strings of 1.5 billion chars cannot be built in this heap; the sum is what is under test, so
-        // use the largest a 256 MB heap holds, which already exceeds the limit twice over.
+    fun `the strings of an html message are added up before the limit is checked`() {
+        // Each string alone is exactly at the limit; only their sum is over it. This does NOT exercise the
+        // Long arithmetic of the sum (that needs more than 2^31 chars in total, which no test heap holds): it
+        // only pins that the sum, not each string, is what is compared with the limit.
         val big = "a".repeat(max)
         assertRejectedCleanly(ClipboardMessage(ClipboardContent.Html(big, big), 1, null))
     }
@@ -77,7 +78,7 @@ class ClipboardCodecSizeTest {
     fun `a message whose strings fit but whose UTF-8 does not still throws ProtocolException`() {
         // 4 million euro signs: 4 million chars (under the check) but 12 MB of UTF-8.
         // Only encode() enforces the byte limit; encodeBody() has no limit of its own beyond the length check.
-        val e = assertFailsWith<ProtocolException> {
+        val e = assertFailsWith<MessageTooLargeException> {
             ClipboardCodec.encode(ClipboardMessage(ClipboardContent.Text("\u20AC".repeat(4_000_000)), 1, null))
         }
         assertNull(e.cause)
@@ -86,7 +87,7 @@ class ClipboardCodecSizeTest {
     @Test
     fun `writeMessage writes nothing for a message rejected by the length check`() {
         val out = ByteArrayOutputStream()
-        assertFailsWith<ProtocolException> {
+        assertFailsWith<MessageTooLargeException> {
             ClipboardCodec.writeMessage(out, ClipboardMessage(ClipboardContent.Text("a".repeat(max + 1)), 1, null))
         }
         assertEquals(0, out.size())
