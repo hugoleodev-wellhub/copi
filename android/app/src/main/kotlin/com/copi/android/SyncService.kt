@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -23,6 +25,8 @@ import com.copi.sync.ClientId
 import com.copi.sync.ClipWrite
 import com.copi.sync.Endpoint
 import com.copi.sync.LatestWins
+import com.copi.sync.NetworkEvent
+import com.copi.sync.NetworkEventGate
 import com.copi.sync.SyncConfig
 import com.copi.sync.SyncListener
 import com.copi.sync.SyncSession
@@ -61,15 +65,12 @@ import com.copi.sync.toClipWrite
 class SyncService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var session: SyncSession? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
     private var closed = false
     private var stateText = ""
     private var imagesIgnored = 0
     private var writeFailures = 0
     private val clipWrites = LatestWins<ClipWrite>(execute = { main.post(it) }, consume = ::writeClipboard)
-    private var sawInitialNetwork = false
-    private var lastAvailableNudge = NEVER
-    private var lastLostNudge = NEVER
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -117,7 +118,7 @@ class SyncService : Service() {
         session = sync
         SyncHub.attach(sync, clientId)
         SyncHub.update { SyncHub.Status(running = true, state = SyncState.Connecting) }
-        registerNetworkCallback()
+        registerNetworkCallbacks()
         sync.start()
     }
 
@@ -139,14 +140,15 @@ class SyncService : Service() {
     private fun cleanup() {
         if (closed) return
         closed = true
-        networkCallback?.let {
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        networkCallbacks.forEach {
             try {
-                getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
+                connectivity.unregisterNetworkCallback(it)
             } catch (_: IllegalArgumentException) {
                 // not registered (registration failed); nothing to undo
             }
         }
-        networkCallback = null
+        networkCallbacks.clear()
         main.removeCallbacksAndMessages(null) // drop queued clipboard writes and state updates
         clipWrites.clear() // release a clip that was waiting for the main thread
         val sync = session
@@ -218,34 +220,77 @@ class SyncService : Service() {
 
     // --- network changes -----------------------------------------------------------------------------
 
-    private fun registerNetworkCallback() {
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (!sawInitialNetwork) { // the callback reports the current network once on registration
-                    sawInitialNetwork = true
-                    return
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastAvailableNudge >= NUDGE_DEBOUNCE_MS) {
-                    lastAvailableNudge = now
-                    session?.nudge()
-                }
-            }
+    /**
+     * Two callbacks feed one [NetworkEventGate], which decides what nudges the session (see its docs for
+     * the replay and debounce rules). The default-network callback sees Wi-Fi/cellular switches and, since
+     * the default network can be a VPN, often a VPN coming up too; the VPN callback is there because it is
+     * not guaranteed to (a VPN that does not become the default network is invisible to the first one), and
+     * the connection target is usually a Tailscale address. Both run on the main thread.
+     *
+     * Whether the platform replays an already-present network as an `onAvailable` right after registering is
+     * not stated in the API reference; it is observed behaviour, handled by telling the gate what existed at
+     * registration so it can skip that replay and no more.
+     */
+    private fun registerNetworkCallbacks() {
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val gate = NetworkEventGate(
+            defaultNetworkPresent = hasDefaultNetwork(connectivity),
+            vpnPresent = hasVpnNetwork(connectivity),
+            clock = SystemClock::elapsedRealtime,
+        )
+        register("default", { connectivity.registerDefaultNetworkCallback(it, main) }, gate,
+            NetworkEvent.DEFAULT_AVAILABLE, NetworkEvent.DEFAULT_LOST)
+        // A request for the VPN transport only matches a VPN network if NOT_VPN, which every new
+        // NetworkRequest.Builder requires by default, is dropped.
+        val vpnRequest = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        register("vpn", { connectivity.registerNetworkCallback(vpnRequest, it, main) }, gate,
+            NetworkEvent.VPN_AVAILABLE, NetworkEvent.VPN_LOST)
+    }
 
-            override fun onLost(network: Network) {
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastLostNudge >= NUDGE_DEBOUNCE_MS) {
-                    lastLostNudge = now
-                    session?.nudge()
-                }
-            }
+    private fun register(
+        name: String,
+        registration: (ConnectivityManager.NetworkCallback) -> Unit,
+        gate: NetworkEventGate,
+        available: NetworkEvent,
+        lost: NetworkEvent,
+    ) {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = onNetworkEvent(name, gate, available)
+
+            override fun onLost(network: Network) = onNetworkEvent(name, gate, lost)
         }
         try {
-            getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(callback, main)
-            networkCallback = callback
+            registration(callback)
+            networkCallbacks += callback
         } catch (e: RuntimeException) {
-            Log.w(TAG, "network callback not registered: ${e.javaClass.simpleName}") // sync still works, just slower to notice changes
+            Log.w(TAG, "$name network callback not registered: ${e.javaClass.simpleName}") // sync still works, just slower to notice changes
         }
+    }
+
+    private fun onNetworkEvent(name: String, gate: NetworkEventGate, event: NetworkEvent) {
+        val nudge = gate.shouldNudge(event)
+        Log.d(TAG, "network event $event ($name): ${if (nudge) "reconnecting now" else "ignored"}")
+        if (nudge) session?.nudge()
+    }
+
+    private fun hasDefaultNetwork(connectivity: ConnectivityManager): Boolean = try {
+        connectivity.activeNetwork != null
+    } catch (_: RuntimeException) {
+        true // unknown: assume the replay will come, the cost of being wrong is one ignored event
+    }
+
+    // getAllNetworks() is deprecated (API 31) for apps that need per-network detail; here it is only asked whether
+    // any VPN exists right now, once, and works on every API level this app supports.
+    @Suppress("DEPRECATION")
+    private fun hasVpnNetwork(connectivity: ConnectivityManager): Boolean = try {
+        connectivity.allNetworks.any {
+            connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    } catch (_: RuntimeException) {
+        true
     }
 
     // --- what the session reports ---------------------------------------------------------------------
@@ -298,8 +343,6 @@ class SyncService : Service() {
         private const val CHANNEL_ID = "copi_sync"
         private const val NOTIFICATION_ID = 1
         private const val CLIP_LABEL = "copi"
-        private const val NUDGE_DEBOUNCE_MS = 1_000L
-        private const val NEVER = -1_000_000L
         private const val ACTION_STOP = "com.copi.android.action.STOP"
 
         /** Starts sync from the saved address. Call while the app is visible; may throw [IllegalStateException]. */
