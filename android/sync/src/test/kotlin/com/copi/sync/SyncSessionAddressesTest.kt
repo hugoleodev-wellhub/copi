@@ -144,6 +144,17 @@ class SyncSessionAddressesTest : SessionFixture() {
     }
 
     @Test
+    fun `a duplicate in the resolution does not use up the cap or the budget`() {
+        // [A, A, B] with A a black hole: without de-duplication A is tried twice and the budget is gone before B.
+        val timeoutMs = 300
+        val rig = Rig(mapOf(1 to Behaviour.BlackHole, 2 to Behaviour.Accept))
+        sessionFor(rig, { listOf(addr(1), addr(1), addr(2)) }, connectTimeoutMs = timeoutMs).start()
+
+        assertEquals("10.0.0.2:${server.port}", recorder.awaitState<SyncState.Connected>().address)
+        assertEquals(listOf(1, 2), rig.octets())
+    }
+
+    @Test
     fun `an empty resolution counts as an unresolvable host`() {
         val lookups = AtomicInteger()
         sessionFor(Rig(mapOf(1 to Behaviour.Accept)), {

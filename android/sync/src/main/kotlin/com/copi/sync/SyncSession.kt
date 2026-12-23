@@ -57,8 +57,9 @@ public data class SyncConfig(
  *
  * **Addresses.** A host name can resolve to several addresses (a dual-stack name may list IPv6 first while
  * the server only listens on IPv4). Each cycle resolves again and tries the addresses in the resolver's
- * order, at most [MAX_ADDRESSES], until one connects; the state reports the one that did. The rule that keeps
- * dead addresses from stalling a cycle: the cycle has a budget of twice [SyncConfig.connectTimeoutMs], counted from
+ * order, skipping repeats (by [InetAddress] equality, which ignores an IPv6 scope id) and trying at most
+ * [MAX_ADDRESSES], until one connects; the state reports the one that did. The rule that keeps dead addresses
+ * from stalling a cycle: the cycle has a budget of twice [SyncConfig.connectTimeoutMs], counted from
  * the start of the first attempt (name resolution is not part of it); each attempt's timeout is
  * [SyncConfig.connectTimeoutMs] or what is left of the budget, whichever is smaller, and no new attempt starts once
  * the budget is spent. So a refused address costs nothing, one black hole costs up to the connect timeout, and
@@ -246,7 +247,7 @@ public class SyncSession(
     private fun connectAndRead(state: AttemptState): String {
         val addresses = resolver(config.host)
         if (addresses.isEmpty()) throw UnknownHostException(config.host)
-        val (socket, address) = connectToFirstReachable(addresses.take(MAX_ADDRESSES)) ?: return "stopped"
+        val (socket, address) = connectToFirstReachable(addresses.distinct().take(MAX_ADDRESSES)) ?: return "stopped"
         socket.tcpNoDelay = true
         socket.keepAlive = true
 
