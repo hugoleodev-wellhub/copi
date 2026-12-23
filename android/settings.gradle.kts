@@ -29,4 +29,5 @@ dependencyResolutionManagement {
 rootProject.name = "copi-android"
 
 include(":protocol")
+include(":sync")
 include(":app")
