@@ -108,13 +108,14 @@ class SyncService : Service() {
     // --- lifecycle -----------------------------------------------------------------------------------
 
     private fun startSession(endpoint: Endpoint) {
+        val clientId = ClientId.generate()
         val sync = SyncSession(
-            SyncConfig(host = endpoint.host, port = endpoint.port, clientId = ClientId.generate()),
+            SyncConfig(host = endpoint.host, port = endpoint.port, clientId = clientId),
             Listener(),
             logger = { Log.d(TAG, it) },
         )
         session = sync
-        SyncHub.session = sync
+        SyncHub.attach(sync, clientId)
         SyncHub.update { SyncHub.Status(running = true, state = SyncState.Connecting) }
         registerNetworkCallback()
         sync.start()
@@ -150,7 +151,7 @@ class SyncService : Service() {
         clipWrites.clear() // release a clip that was waiting for the main thread
         val sync = session
         session = null
-        SyncHub.session = null
+        SyncHub.detach()
         if (sync != null) {
             // stop() joins the worker for up to two seconds (a DNS lookup cannot be interrupted); keep that off the main thread.
             Thread({ sync.stop() }, "copi-stop").start()
