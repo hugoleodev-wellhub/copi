@@ -44,6 +44,11 @@ the `android/` directory in Android Studio and run the `app` configuration.
    connected client's clipboard. The trade-off of binding to the Tailscale address: the server fails to start
    if Tailscale is not up yet (when it runs as a LaunchAgent or service at login, make it retry or start it
    after Tailscale). On the phone use that same IP, or the PC's MagicDNS name, as the server address.
+
+   Once the server is bound to the Tailscale address, **every client must reach it through that address**,
+   including the PC's own `copi client`: `127.0.0.1` and the LAN address no longer work. Update any existing
+   client command (for example a LaunchAgent or service that runs `copi client --server ...`) to
+   `--server <tailscale-ip>:9527`.
 2. Open the app, enter `host` or `host:port` in the server field (port 9527 if you leave it out, IPv6 as
    `[addr]:port`) and tap **Start**. On Android 13+ the app asks to show notifications; if you say no, sync
    still runs but its notification (status and Stop button) is hidden, and the app says so.
