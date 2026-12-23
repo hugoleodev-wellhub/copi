@@ -21,5 +21,6 @@ android {
 }
 
 dependencies {
-    implementation(project(":protocol"))
+    // `:sync` exposes `:protocol` through `api`, so `ClipboardMessage` & co. are visible here too.
+    implementation(project(":sync"))
 }

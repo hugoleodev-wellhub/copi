@@ -1,5 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Copi</string>
-    <string name="placeholder_label">Copi Android client (placeholder)\nProtocol frame limit: %1$d</string>
+
+    <!-- Main screen -->
+    <string name="server_label">Server (host or host:port), for example 100.64.0.1:9527</string>
+    <string name="unencrypted_note">Traffic is not encrypted. Use copi only over Tailscale or another private network.</string>
+    <string name="notifications_hint">Notifications are blocked, so the sync notification is hidden. Sync still runs; allow notifications in system settings to see its status and the Stop button.</string>
+    <string name="button_start">Start</string>
+    <string name="button_stop">Stop</string>
+
+    <!-- Address validation -->
+    <string name="error_empty">Enter the server address</string>
+    <string name="error_whitespace">The address cannot contain spaces</string>
+    <string name="error_missing_host">The host is missing</string>
+    <string name="error_invalid_host">Not a valid host name or IP address</string>
+    <string name="error_ipv6_brackets">Put IPv6 addresses in brackets, like [fd7a::1]:9527</string>
+    <string name="error_invalid_port">The port must be a number</string>
+    <string name="error_port_range">The port must be between 1 and 65535</string>
+
+    <!-- Status line and notification text -->
+    <string name="status_not_running">Not running</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected to %1$s</string>
+    <string name="status_reconnecting">Reconnecting in %1$d s: %2$s</string>
+    <string name="status_reconnecting_now">Reconnecting now: %1$s</string>
+    <string name="status_stopped">Stopped</string>
+    <plurals name="status_images_ignored">
+        <item quantity="one">%1$d image ignored: images not supported yet</item>
+        <item quantity="other">%1$d images ignored: images not supported yet</item>
+    </plurals>
+    <string name="status_failure_address">Stopped: the saved server address is not valid</string>
+    <string name="status_failure_start">Could not start sync: Android did not allow a foreground service right now. Open the app and tap Start.</string>
+
+    <!-- Notification -->
+    <string name="notification_channel_name">Clipboard sync</string>
+    <string name="notification_channel_description">Shows that copi is keeping its connection to your server open.</string>
+    <string name="notification_title">copi</string>
+    <string name="notification_action_stop">Stop</string>
 </resources>
