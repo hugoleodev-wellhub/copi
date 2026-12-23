@@ -1,9 +1,9 @@
 # Copi Android client
 
-Android client for [copi](../README.md) clipboard sync. This directory currently holds the Gradle
-skeleton, the wire-protocol codec, the connection/reconnect logic and the app that receives the PC's
-clipboard on the phone (foreground service and a small settings screen); the Quick Settings tile and the
-share target (phone to PC) land in a follow-up PR.
+Android client for [copi](../README.md) clipboard sync. This directory holds the Gradle skeleton, the
+wire-protocol codec, the connection/reconnect logic and the app: a foreground service that puts the PC's
+clipboard on the phone, a small settings screen, and a Quick Settings tile and a share target that send text
+from the phone to the PC.
 
 ## Modules
 
@@ -11,7 +11,7 @@ share target (phone to PC) land in a follow-up PR.
 | --- | --- |
 | `:protocol` | Pure Kotlin/JVM library (no Android dependencies): `ClipboardMessage`, `ClipboardContent`, and `ClipboardCodec` (framing + JSON). Tested with plain JUnit. |
 | `:sync` | Pure Kotlin/JVM library (plain threads, no coroutines, no Android dependencies, depends on `:protocol`): `SyncSession`, a self-reconnecting connection to the server, plus `Backoff`, `ClientId`, `Endpoint` (parsing the address the user types), `ClipWrite` (what a received message becomes on the clipboard) and `LatestWins` (latest-value-wins hand-off to the main thread). Tested against a fake server on loopback sockets. |
-| `:app` | Android application (`com.copi.android`, minSdk 29, compileSdk/targetSdk 36): `SyncService` (foreground service), `MainActivity` (settings and status). Plain Android framework views, no AndroidX or other third-party dependencies; depends on `:sync`. |
+| `:app` | Android application (`com.copi.android`, minSdk 29, compileSdk/targetSdk 36): `SyncService` (foreground service), `MainActivity` (settings and status), `SendTileService` and `SendClipboardActivity` (Quick Settings tile), `ShareActivity` (share target). Plain Android framework views, no AndroidX or other third-party dependencies; depends on `:sync`. |
 
 ## Build and test
 
@@ -56,16 +56,44 @@ the `android/` directory in Android Studio and run the `app` configuration.
    in N s: reason). Text and HTML copied on the PC land on the phone's clipboard.
 4. To stop, tap **Stop** in the app or in the notification. The address is remembered on the device.
 
-What works now: PC to phone, text and HTML (the HTML keeps its markup, with a plain-text fallback for apps that
-only paste text). Images are ignored (the screen counts them: "images not supported yet"). Phone to PC is not
-built yet; it comes with the Quick Settings tile and the share target in the next PR.
+### Sending from the phone to the PC
+
+What works now: text both ways. PC to phone also carries HTML (the HTML keeps its markup, with a plain-text
+fallback for apps that only paste text). Phone to PC is **text only**, and images are ignored in both
+directions (the screen counts the ones received: "images not supported yet"). Both ways need the sync service
+to be running and connected: start it from the app first.
+
+- **Quick Settings tile "Send clipboard".** Swipe down twice to open the Quick Settings panel, tap the pencil
+  (edit), and drag **Send clipboard** into the active tiles. Copy some text anywhere, open the panel and tap
+  the tile: the panel closes and a "Sent to PC" toast confirms (or says what went wrong: "Not connected — start
+  copi sync first", "Clipboard is empty", "Clipboard has no text to send", "Too large to send", "Couldn't
+  send"). The tile is lit while the sync session is connected and dim otherwise (the subtitle says
+  "Connected" or "Not connected"). It does not start the sync service (Android 12+ does not let a
+  foreground service start from the background); when not connected, a tap still works and just says so.
+- **Share target "copi (send to PC)".** In any app, **Share**, then pick **copi (send to PC)**. A small dialog
+  shows the first 200 characters of the text and how long it is; **Send** transmits it, **Cancel** (or Back, or
+  a tap outside) sends nothing. Only plain text is accepted.
+- **Why sharing needs one confirmation tap, on purpose.** A share target has to be visible to other apps, so
+  any app on the phone can open it with text of its own. If it sent without asking, a malicious app could
+  silently put text on your PC's clipboard, where the next paste would run or send it (paste-jacking). The
+  confirmation, with a preview of what would be sent, is what stops that; it costs one extra tap per share.
+  The preview is one line with control characters and text-direction overrides removed, so what an app
+  writes cannot disguise itself. The tile has no such step: it is not visible to other apps and sends only
+  what you have copied yourself.
+- **Limit.** A message can be at most 10,000,000 bytes on the wire (the protocol limit); a text whose
+  character count alone is over that is refused up front with "Too large to send", without being copied. A
+  share also passes through an Android IPC call with a smaller buffer (around 1 MB), so very long text may
+  never reach the share dialog; use the tile for those.
+- **A message sent from the phone does not come back to it.** The server broadcasts every message to all
+  clients, the sender included, and the app drops those carrying its own client id (the tile and the share
+  target use the same id as the running service).
 
 Things to know:
 
 - **Not encrypted.** The protocol is plain TCP with no authentication, like the rest of copi. Use it only over
   Tailscale or another private network, and never expose the server port to the internet.
 - **Clipboard limits.** Android 10+ lets apps write the clipboard from the background but not read it (see
-  below), which is why this direction needs no special permission. The size of a clip you can write is not
+  below), which is why PC to phone needs no special permission. The size of a clip you can write is not
   documented and depends on the device: the system passes it through an IPC call (Binder) with a limited
   buffer, so a large text (around a megabyte, sometimes less) can be refused. The app then keeps running and
   the status line says "N clips couldn't be copied (too large?)"; the count resets when sync stops. Clips are
@@ -85,7 +113,9 @@ Things to know:
   itself: Android 12+ forbids starting a foreground service from the background, so the service is
   deliberately not sticky. Open the app and tap Start again.
 - **No hooks for other apps.** The service is not exported and the address is read only from the app's own
-  settings, so no other app can point the clipboard sync at its own server.
+  settings, so no other app can point the clipboard sync at its own server. The only components other apps can
+  reach are the share dialog (which always asks first), the system-only Quick Settings binding and the launcher
+  activity; the activity the tile opens is not exported.
 
 ## Wire protocol
 
@@ -128,6 +158,10 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   noticed.
 - **`send(message)`**: phone to PC direction, thread-safe, one frame at a time. Returns `Sent`,
   `NotConnected` (nothing is queued) or `Failed`. It has no write timeout, so call it off the UI thread.
+  A message whose strings alone are longer than the frame limit is rejected by the codec before any copy
+  is made (`ProtocolException`, so `Failed`), so a huge text cannot run the process out of memory.
+- **`SendPolicy` and `Preview`**: the pure decisions behind the tile and share target (is this text sendable,
+  what does a `SendResult` mean for the user, the single-line surrogate-safe excerpt the share dialog shows).
 - **`stop()`**: idempotent, closes the socket, then waits up to 2 s for the worker thread (a DNS lookup
   cannot be interrupted, so it may still be finishing; the thread is a daemon and exits when it returns),
   delivers `Stopped` exactly once and nothing after it. Call it off the main thread, as the app does.
@@ -138,10 +172,13 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
 
 ## Android clipboard limits
 
-Since Android 10 (API 29, hence `minSdk` 29) apps in the background cannot read the clipboard, so
-phone to PC sync cannot watch it; it will use a Quick Settings tile and a share target that the user
-triggers explicitly (planned PR). Writing the clipboard is allowed without focus, so PC to phone sync
-needs no special permission; the foreground service only keeps the socket alive.
+Since Android 10 (API 29, hence `minSdk` 29) apps in the background cannot read the clipboard, only the app
+in focus (or the default keyboard) can. So phone to PC sync cannot watch the clipboard: the user triggers it
+explicitly, with the Quick Settings tile or the share target. A tile cannot read the clipboard itself either,
+so tapping it opens a transparent, non-exported activity (`SendClipboardActivity`) that reads the clipboard
+once its window has focus, sends it, shows the toast and closes at once (no animation, not in Recents). Writing
+the clipboard is allowed without focus, so PC to phone sync needs no special permission; the foreground service
+only keeps the socket alive.
 
 ## The app
 
@@ -152,7 +189,23 @@ needs no special permission; the foreground service only keeps the socket alive.
   sideloaded app. If the app is ever published on Play, revisit this.
 - **Permissions**: `INTERNET`, `ACCESS_NETWORK_STATE` (network-change callbacks), `FOREGROUND_SERVICE`,
   `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS` (Android 13+, runtime).
-- **Process-wide seam**: `SyncHub` holds the running `SyncSession`; the tile and share target of the next PR
-  call `SyncHub.send(message)` (returns `NotConnected` when the service is off; blocking, so off the main
-  thread).
-- Clipboard content is never logged; debug logs carry only the kind and length of what was written.
+- **Process-wide seam**: `SyncHub` holds the running `SyncSession` together with its client id; the tile and
+  the share target call `SyncHub.sendText(text)` (returns `NotConnected` when the service is off). It blocks
+  on the socket, so `ClipSender` runs it on a short-lived worker thread and reports the outcome as a toast.
+  Anything that goes wrong while sending, including running out of memory for a very large text, ends as
+  "Couldn't send" rather than a crash.
+- **Tile to activity**: `SendTileService` opens `SendClipboardActivity` with `startActivityAndCollapse(PendingIntent)`
+  on Android 14+ and `startActivityAndCollapse(Intent)` on Android 10 to 13, asking to unlock first when the
+  device is locked.
+- Clipboard content is never logged, shown in a toast or kept; debug logs carry only the kind and length of what
+  was read, written or sent.
+- **What was verified, and what was not.** Both entry points were exercised end to end on one Android 17
+  (API 37) emulator against a relay-only copi server: the tile (clipboard text arrives on the PC, the tile
+  follows the connection, "Not connected" and "Clipboard is empty" are reported), the share dialog (Cancel
+  sends nothing, Send does, via the system share chooser too), text of about 700,000 characters through the
+  tile, 95,000 characters through the share, reconnecting after the server restarts, Stop from the
+  notification, and that the tile's activity cannot be started from outside. Not tried: Android versions
+  below 17 (the API 29 to 33 `Intent` overload of `startActivityAndCollapse` is untested), real devices,
+  vendor-modified Quick Settings, a clipboard or share of several megabytes (Android's own limit on IPC
+  size stops those before they reach the app; the 10 MB protocol limit is covered by unit tests only), and
+  the lock-screen path of the tile.
