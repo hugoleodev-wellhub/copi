@@ -110,10 +110,21 @@ public object ClipboardCodec {
      * byte for byte (checked by the golden tests). Unpaired UTF-16 surrogates in any string cannot be
      * represented in UTF-8: they are replaced by U+FFFD (serde cannot hold them in a Rust `String` either).
      *
-     * @throws ProtocolException the timestamp is negative (Rust `u64`), or an image dimension is outside 0..=4294967295 (Rust `u32`)
+     * Before anything is built, the payload strings are measured: every UTF-16 char takes at least one
+     * byte in UTF-8, so a message whose strings alone are longer than [MAX_FRAME_LENGTH] chars cannot fit,
+     * and is rejected without allocating the JSON tree or its UTF-8 copy (a huge share would otherwise run
+     * the process out of memory instead of failing cleanly).
+     *
+     * @throws ProtocolException the timestamp is negative (Rust `u64`), an image dimension is outside 0..=4294967295 (Rust `u32`),
+     *   or the strings of [message] are already longer than [MAX_FRAME_LENGTH] chars
      */
     public fun encodeBody(message: ClipboardMessage): ByteArray {
         if (message.timestamp < 0) throw ProtocolException("timestamp must be non-negative (u64 on the wire)")
+        val chars = payloadChars(message)
+        if (chars > MAX_FRAME_LENGTH) {
+            // A lower bound only (escaping and multi-byte chars make the real body bigger); fixed text and numbers.
+            throw ProtocolException("Message body is at least $chars bytes, max is $MAX_FRAME_LENGTH")
+        }
         val root = buildJsonObject {
             put("content", contentToJson(message.content))
             put("timestamp", message.timestamp)
@@ -224,6 +235,16 @@ public object ClipboardCodec {
                 put("text", content.text)
             })
         }
+    }
+
+    /** Total length, in UTF-16 chars, of every string [message] puts on the wire. A [Long]: two strings can add up past `Int.MAX_VALUE`. */
+    private fun payloadChars(message: ClipboardMessage): Long {
+        val content = when (val c = message.content) {
+            is ClipboardContent.Text -> c.text.length.toLong()
+            is ClipboardContent.Image -> c.data.length.toLong()
+            is ClipboardContent.Html -> c.html.length.toLong() + c.text.length
+        }
+        return content + (message.clientId?.length ?: 0)
     }
 
     private fun requireDimension(value: Long, name: String) {
