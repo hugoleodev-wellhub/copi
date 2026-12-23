@@ -8,6 +8,8 @@
 
 A cross-platform clipboard synchronization tool for Linux and macOS, written in Rust.
 
+An Android client is in progress: see [android/README.md](android/README.md).
+
 ## Features
 
 - ✨ Cross-platform support (Linux and macOS)
