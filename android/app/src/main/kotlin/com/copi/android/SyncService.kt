@@ -22,6 +22,7 @@ import com.copi.protocol.ClipboardMessage
 import com.copi.sync.ClientId
 import com.copi.sync.ClipWrite
 import com.copi.sync.Endpoint
+import com.copi.sync.LatestWins
 import com.copi.sync.SyncConfig
 import com.copi.sync.SyncListener
 import com.copi.sync.SyncSession
@@ -49,6 +50,11 @@ import com.copi.sync.toClipWrite
  * the clipboard, the notification or [SyncHub] is posted to the main thread first. Clipboard content is
  * never logged, only its kind and length, at debug level.
  *
+ * **Backpressure.** Clipboard writes go through a [LatestWins]: at most one write runnable is ever queued
+ * on the main thread and it carries only the newest clip, so a burst (or a hostile peer, the server port has
+ * no authentication) cannot queue up many runnables that each pin a frame of up to 10 MB. Clips that were
+ * overtaken before the main thread got to them are dropped, which is what a one-item clipboard does anyway.
+ *
  * **Security.** The service is not exported and reads the server address only from [Settings]; start
  * intents carry no data.
  */
@@ -59,6 +65,7 @@ class SyncService : Service() {
     private var closed = false
     private var stateText = ""
     private var imagesIgnored = 0
+    private val clipWrites = LatestWins<ClipWrite>(execute = { main.post(it) }, consume = ::writeClipboard)
     private var sawInitialNetwork = false
     private var lastAvailableNudge = NEVER
     private var lastLostNudge = NEVER
@@ -139,6 +146,7 @@ class SyncService : Service() {
         }
         networkCallback = null
         main.removeCallbacksAndMessages(null) // drop queued clipboard writes and state updates
+        clipWrites.clear() // release a clip that was waiting for the main thread
         val sync = session
         session = null
         SyncHub.session = null
@@ -249,7 +257,8 @@ class SyncService : Service() {
                 Log.d(TAG, "ignored a message with nothing to write")
                 return
             }
-            main.post { onClipboardMessage(write, image) }
+            if (image) main.post { onImageIgnored() }
+            if (write != null) clipWrites.offer(write) // coalesced: only the newest pending clip is kept
         }
 
         override fun onState(state: SyncState) {
@@ -257,17 +266,16 @@ class SyncService : Service() {
         }
     }
 
-    private fun onClipboardMessage(write: ClipWrite?, image: Boolean) {
+    private fun onImageIgnored() {
         if (closed) return
-        if (image) {
-            imagesIgnored++
-            SyncHub.update { it.copy(imagesIgnored = imagesIgnored) }
-            Log.d(TAG, "ignored an image (not supported yet)")
-        }
-        if (write != null) writeClipboard(write)
+        imagesIgnored++
+        SyncHub.update { it.copy(imagesIgnored = imagesIgnored) }
+        Log.d(TAG, "ignored an image (not supported yet)")
     }
 
+    /** Main thread, from [clipWrites]. */
     private fun writeClipboard(write: ClipWrite) {
+        if (closed) return
         val (clip, kind, length) = when (write) {
             is ClipWrite.PlainText -> Triple(ClipData.newPlainText(CLIP_LABEL, write.text), "text", write.text.length)
             is ClipWrite.Html -> Triple(ClipData.newHtmlText(CLIP_LABEL, write.text, write.html), "html", write.html.length)
