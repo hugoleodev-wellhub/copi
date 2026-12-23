@@ -18,3 +18,18 @@ release_notes.md
 # Backup files
 *.bak
 *.tmp
+
+# Android (android/)
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+android/.kotlin/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.keystore
+*.jks
