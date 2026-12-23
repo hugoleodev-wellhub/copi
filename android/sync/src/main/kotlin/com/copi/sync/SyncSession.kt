@@ -44,6 +44,7 @@ public data class SyncConfig(
     val healthyConnectionMs: Long = 10_000,
 ) {
     init {
+        require(connectTimeoutMs > 0) { "connectTimeoutMs must be positive" } // 0 means "wait forever" to Socket.connect
         require(frameTimeoutMs > 0) { "frameTimeoutMs must be positive" }
         require(frameBytesPerSecond > 0) { "frameBytesPerSecond must be positive" }
     }
