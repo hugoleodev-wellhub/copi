@@ -35,7 +35,14 @@ import kotlinx.serialization.json.put
  * anything the peer sent: not the parser's own message (it quotes the input and echoes unknown key
  * names), not a value, not a key.
  */
-public class ProtocolException(message: String) : IOException(message)
+public open class ProtocolException(message: String) : IOException(message)
+
+/**
+ * A message that cannot be sent because its body would exceed [ClipboardCodec.MAX_FRAME_LENGTH]. A
+ * [ProtocolException] of its own so that a sender can tell "too large" (nothing the user can retry) from the
+ * other reasons a message cannot be framed. Same rules for the message: fixed text and numbers only.
+ */
+public class MessageTooLargeException(message: String) : ProtocolException(message)
 
 /**
  * Wire format: `[4-byte big-endian length][JSON body]`, length in 1..=[MAX_FRAME_LENGTH].
@@ -66,13 +73,13 @@ public object ClipboardCodec {
     /**
      * Frame [message]: length prefix followed by the JSON body.
      *
-     * @throws ProtocolException the body would exceed [MAX_FRAME_LENGTH], or [message] has a value the wire
-     *   cannot carry (see [encodeBody])
+     * @throws MessageTooLargeException the body would exceed [MAX_FRAME_LENGTH]
+     * @throws ProtocolException [message] has a value the wire cannot carry (see [encodeBody])
      */
     public fun encode(message: ClipboardMessage): ByteArray {
         val body = encodeBody(message)
         if (body.size > MAX_FRAME_LENGTH) {
-            throw ProtocolException("Message body is ${body.size} bytes, max is $MAX_FRAME_LENGTH")
+            throw MessageTooLargeException("Message body is ${body.size} bytes, max is $MAX_FRAME_LENGTH")
         }
         return ByteBuffer.allocate(4 + body.size).putInt(body.size).put(body).array()
     }
@@ -110,10 +117,21 @@ public object ClipboardCodec {
      * byte for byte (checked by the golden tests). Unpaired UTF-16 surrogates in any string cannot be
      * represented in UTF-8: they are replaced by U+FFFD (serde cannot hold them in a Rust `String` either).
      *
-     * @throws ProtocolException the timestamp is negative (Rust `u64`), or an image dimension is outside 0..=4294967295 (Rust `u32`)
+     * Before anything is built, the payload strings are measured: every UTF-16 char takes at least one
+     * byte in UTF-8, so a message whose strings alone are longer than [MAX_FRAME_LENGTH] chars cannot fit,
+     * and is rejected without allocating the JSON tree or its UTF-8 copy (a huge share would otherwise run
+     * the process out of memory instead of failing cleanly).
+     *
+     * @throws MessageTooLargeException the strings of [message] are already longer than [MAX_FRAME_LENGTH] chars
+     * @throws ProtocolException the timestamp is negative (Rust `u64`) or an image dimension is outside 0..=4294967295 (Rust `u32`)
      */
     public fun encodeBody(message: ClipboardMessage): ByteArray {
         if (message.timestamp < 0) throw ProtocolException("timestamp must be non-negative (u64 on the wire)")
+        val chars = payloadChars(message)
+        if (chars > MAX_FRAME_LENGTH) {
+            // A lower bound only (escaping and multi-byte chars make the real body bigger); fixed text and numbers.
+            throw MessageTooLargeException("Message body is at least $chars bytes, max is $MAX_FRAME_LENGTH")
+        }
         val root = buildJsonObject {
             put("content", contentToJson(message.content))
             put("timestamp", message.timestamp)
@@ -224,6 +242,16 @@ public object ClipboardCodec {
                 put("text", content.text)
             })
         }
+    }
+
+    /** Total length, in UTF-16 chars, of every string [message] puts on the wire. A [Long]: two strings can add up past `Int.MAX_VALUE`. */
+    private fun payloadChars(message: ClipboardMessage): Long {
+        val content = when (val c = message.content) {
+            is ClipboardContent.Text -> c.text.length.toLong()
+            is ClipboardContent.Image -> c.data.length.toLong()
+            is ClipboardContent.Html -> c.html.length.toLong() + c.text.length
+        }
+        return content + (message.clientId?.length ?: 0)
     }
 
     private fun requireDimension(value: Long, name: String) {

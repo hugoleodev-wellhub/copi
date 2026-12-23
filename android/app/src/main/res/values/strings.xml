@@ -41,4 +41,46 @@
     <string name="notification_channel_description">Shows that copi is keeping its connection to your server open.</string>
     <string name="notification_title">copi</string>
     <string name="notification_action_stop">Stop</string>
+
+    <!-- Phone to PC: Quick Settings tile and share target -->
+    <string name="tile_label">Send clipboard</string>
+    <string name="tile_connected">Connected</string>
+    <string name="tile_not_connected">Not connected</string>
+    <string name="share_label">copi (send to PC)</string>
+    <string name="share_confirm_title">Send to your PC?</string>
+    <string name="share_send">Send</string>
+    <!-- The summary under the preview in the share dialog; "invisible" counts include the part not shown -->
+    <plurals name="share_summary_chars">
+        <item quantity="one">%1$,d character</item>
+        <item quantity="other">%1$,d characters</item>
+    </plurals>
+    <plurals name="share_summary_lines">
+        <item quantity="one">%1$,d line</item>
+        <item quantity="other">%1$,d lines</item>
+    </plurals>
+    <string name="share_summary_totals">%1$s, %2$s</string>
+    <plurals name="share_summary_hidden">
+        <item quantity="one">%1$,d invisible character, shown as ▯</item>
+        <item quantity="other">%1$,d invisible characters, shown as ▯</item>
+    </plurals>
+    <plurals name="share_summary_spaces">
+        <item quantity="one">%1$,d unusual space, shown as ·</item>
+        <item quantity="other">%1$,d unusual spaces, shown as ·</item>
+    </plurals>
+    <plurals name="share_summary_more">
+        <item quantity="one">%1$,d more character not shown</item>
+        <item quantity="other">%1$,d more characters not shown</item>
+    </plurals>
+    <plurals name="send_sent">
+        <item quantity="one">Sent to PC (%1$,d character)</item>
+        <item quantity="other">Sent to PC (%1$,d characters)</item>
+    </plurals>
+    <string name="send_not_connected">Not connected — start copi sync first</string>
+    <string name="send_empty">Clipboard is empty</string>
+    <string name="send_not_text">Clipboard has no text to send</string>
+    <string name="send_nothing_shared">Nothing to send</string>
+    <string name="send_shared_not_text">Only plain text can be sent</string>
+    <string name="send_too_large">Too large to send (the limit is 10 MB)</string>
+    <string name="send_sensitive">Clipboard is marked sensitive — use Share to send it</string>
+    <string name="send_failed">Couldn\'t send</string>
 </resources>

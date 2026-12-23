@@ -2,6 +2,7 @@ package com.copi.sync
 
 import com.copi.protocol.ClipboardCodec
 import com.copi.protocol.ClipboardMessage
+import com.copi.protocol.MessageTooLargeException
 import com.copi.protocol.ProtocolException
 import java.io.EOFException
 import java.io.IOException
@@ -127,13 +128,16 @@ public class SyncSession(
      * Writes [message] to the live connection, as one frame that never interleaves with another
      * [send]. Safe from any thread but blocking: it returns once the bytes are handed to the OS, which
      * for a peer that stopped reading can take long (there is no write timeout), so call it off the UI
-     * thread. Returns [SendResult.NotConnected] right away when there is no connection; nothing is queued.
+     * thread. Returns [SendResult.NotConnected] right away when there is no connection (nothing is queued) and
+     * [SendResult.TooLarge] for a message that does not fit in a frame (the connection stays up).
      */
     public fun send(message: ClipboardMessage): SendResult = synchronized(writeLock) {
         val conn = connection ?: return SendResult.NotConnected
         try {
             ClipboardCodec.writeMessage(conn.output, message)
             SendResult.Sent
+        } catch (_: MessageTooLargeException) {
+            SendResult.TooLarge // nothing was written, the connection is fine
         } catch (e: ProtocolException) {
             SendResult.Failed(e.message ?: "message cannot be framed") // nothing was written
         } catch (e: IOException) {

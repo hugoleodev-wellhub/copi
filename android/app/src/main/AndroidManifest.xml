@@ -17,8 +17,9 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Copi">
 
-        <!-- The only exported component. It takes no intent extras: nothing outside the app can set
-             the server address or start the sync. -->
+        <!-- Exported components: this launcher activity, the share target and the Quick Settings tile.
+             The launcher activity takes no intent extras: nothing outside the app can set the server
+             address or start the sync. -->
         <activity
             android:name=".MainActivity"
             android:exported="true">
@@ -37,6 +38,47 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Long-lived TCP connection to a user-configured clipboard sync server, kept open for as long as the user leaves sync switched on (no time limit applies)." />
+        </service>
+
+        <!-- Share target for plain text. Exported because share targets must be; any app can therefore start
+             it, so it only ever shows a confirmation (preview, Send / Cancel) and sends nothing by itself.
+             It reads EXTRA_TEXT and nothing else. -->
+        <activity
+            android:name=".ShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_label"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Copi.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- Opened by the Quick Settings tile to read the clipboard (needs window focus) and send it.
+             Not exported: reads no extras, and only this app can start it. -->
+        <activity
+            android:name=".SendClipboardActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Copi.Transparent" />
+
+        <!-- The "Send clipboard" tile. The platform binds to it, so it has to be exported; only the system
+             holds BIND_QUICK_SETTINGS_TILE, which is what keeps other apps out. -->
+        <service
+            android:name=".SendTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_send"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
     </application>
 

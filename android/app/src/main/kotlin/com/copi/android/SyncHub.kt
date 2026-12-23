@@ -2,20 +2,21 @@ package com.copi.android
 
 import android.os.Handler
 import android.os.Looper
-import com.copi.protocol.ClipboardMessage
+import com.copi.sync.OutgoingMessage
 import com.copi.sync.SendResult
 import com.copi.sync.SyncSession
 import com.copi.sync.SyncState
 
 /**
- * Process-wide meeting point between [SyncService], the UI and, in a later PR, the Quick Settings tile
- * and the share target.
+ * Process-wide meeting point between [SyncService], the UI, the Quick Settings tile and the share target.
  *
  * - [status] and its listeners live on the main thread: the service updates it there and the Activity
  *   registers in `onStart` / unregisters in `onStop`.
- * - [session] is the running service's connection, readable from any thread. It is null while the
- *   service is not running. The process holds the service and the hub together, so they die together
- *   and the hub can never claim a connection that does not exist.
+ * - The running service's connection is held with the client id it was created with, as one unit that
+ *   any thread can read; it is empty while the service is not running. The process holds the service and
+ *   the hub together, so they die together and the hub can never claim a connection that does not exist.
+ *   Messages sent from here carry that same client id, which is what makes the server's broadcast echo
+ *   of them recognisable (and dropped) by [SyncSession].
  */
 internal object SyncHub {
     /** Why the service could not (keep) run, for the status line. */
@@ -28,7 +29,10 @@ internal object SyncHub {
         /** Clips received but not written because the system refused them (typically too large). */
         val writeFailures: Int = 0,
         val failure: Failure? = null,
-    )
+    ) {
+        /** The service runs and its session has a live connection. */
+        val connected: Boolean get() = running && state is SyncState.Connected
+    }
 
     fun interface Listener {
         fun onStatus(status: Status)
@@ -37,9 +41,20 @@ internal object SyncHub {
     private val main = Handler(Looper.getMainLooper())
     private val listeners = ArrayList<Listener>()
 
+    private class Active(val session: SyncSession, val clientId: String)
+
     @Volatile
-    var session: SyncSession? = null
-        internal set
+    private var active: Active? = null
+
+    /** The service calls this when it starts a session, with the client id that session was configured with. */
+    fun attach(session: SyncSession, clientId: String) {
+        active = Active(session, clientId)
+    }
+
+    /** The service calls this when it stops its session. */
+    fun detach() {
+        active = null
+    }
 
     /** Main thread only. */
     var status: Status = Status()
@@ -64,9 +79,12 @@ internal object SyncHub {
     }
 
     /**
-     * Seam for the phone to PC direction (tile, share target): sends through the running session, or
-     * returns [SendResult.NotConnected] when the service is not running. Blocking, like
-     * [SyncSession.send]: call it off the main thread.
+     * Sends [text] to the PC through the running session as an [OutgoingMessage.text] (current time, the
+     * session's own client id), or returns [SendResult.NotConnected] when the service is not running.
+     * Blocking, like [SyncSession.send]: call it off the main thread. The text is never logged or stored.
      */
-    fun send(message: ClipboardMessage): SendResult = session?.send(message) ?: SendResult.NotConnected
+    fun sendText(text: String): SendResult {
+        val current = active ?: return SendResult.NotConnected
+        return current.session.send(OutgoingMessage.text(text, current.clientId, System.currentTimeMillis() / 1000))
+    }
 }

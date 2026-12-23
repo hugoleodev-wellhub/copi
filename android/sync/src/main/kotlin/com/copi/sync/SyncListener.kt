@@ -43,9 +43,15 @@ public sealed interface SendResult {
     public data object NotConnected : SendResult
 
     /**
-     * Nothing was sent: the message cannot be framed (too large for the protocol), or the write failed,
-     * in which case the connection is dropped and the session reconnects. [reason] never contains
-     * clipboard content.
+     * Nothing was written: the message does not fit in a frame ([com.copi.protocol.ClipboardCodec.MAX_FRAME_LENGTH]
+     * bytes once encoded; a text can be under that many chars and still be over it in UTF-8). The connection is
+     * untouched and the next send works.
+     */
+    public data object TooLarge : SendResult
+
+    /**
+     * Nothing was sent: the message cannot be framed for another reason, or the write failed, in which case
+     * the connection is dropped and the session reconnects. [reason] never contains clipboard content.
      */
     public data class Failed(val reason: String) : SendResult
 }
