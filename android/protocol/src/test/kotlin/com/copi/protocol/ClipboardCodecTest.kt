@@ -121,7 +121,7 @@ class ClipboardCodecTest {
 
     @Test
     fun `encode rejects a negative timestamp`() {
-        assertFailsWith<IllegalArgumentException> {
+        assertFailsWith<ProtocolException> {
             ClipboardCodec.encode(ClipboardMessage(ClipboardContent.Text("a"), -1, null))
         }
     }
@@ -225,8 +225,10 @@ class ClipboardCodecTest {
 
     @Test
     fun `unknown variant tag`() {
+        // The tag itself is peer-controlled and must not be echoed (see `no decode error carries input`).
         val e = assertFailsWith<ProtocolException> { decodeJson("""{"content":{"Video":"x"},"timestamp":1}""") }
-        assertTrue("Video" in e.message.orEmpty())
+        assertTrue("unknown key in 'content'" in e.message.orEmpty(), e.message)
+        assertTrue("Video" !in e.message.orEmpty(), e.message)
     }
 
     @Test
@@ -267,5 +269,237 @@ class ClipboardCodecTest {
             """{"content":{"Html":{"html":"h","text":"t","extra":1}},"timestamp":3,"client_id":"c","v":2,"meta":{"a":[1]}}""",
         )
         assertEquals(ClipboardMessage(ClipboardContent.Html("h", "t"), 3, "c"), m)
+    }
+
+    // --- limits aligned with the server (u32 dimensions, u64 timestamp) ------------------------
+
+    @Test
+    fun `image dimensions use the full u32 range`() {
+        val m = ClipboardMessage(ClipboardContent.Image("x", 4_294_967_295L, 0), 1, null)
+        assertEquals(m, roundTrip(m))
+        val decoded = decodeJson("""{"content":{"Image":{"data":"x","width":4294967295,"height":2147483648}},"timestamp":1}""")
+        assertEquals(ClipboardContent.Image("x", 4_294_967_295L, 2_147_483_648L), decoded.content)
+    }
+
+    @Test
+    fun `image dimensions outside u32 are rejected on decode`() {
+        for (bad in listOf("4294967296", "-1", "1.0", "1e2", "\"1\"", "null", "[1]", "18446744073709551615")) {
+            assertFailsWith<ProtocolException>("width=$bad") {
+                decodeJson("""{"content":{"Image":{"data":"x","width":$bad,"height":1}},"timestamp":1}""")
+            }
+            assertFailsWith<ProtocolException>("height=$bad") {
+                decodeJson("""{"content":{"Image":{"data":"x","width":1,"height":$bad}},"timestamp":1}""")
+            }
+        }
+    }
+
+    @Test
+    fun `number forms serde rejects are rejected for the timestamp too`() {
+        for (bad in listOf("1e2", "1E2", "10e-1", "+1", "\"5\"", "null", "true", "[]", "{}", "1.0")) {
+            assertFailsWith<ProtocolException>("timestamp=$bad") {
+                decodeJson("""{"content":{"Text":"a"},"timestamp":$bad}""")
+            }
+        }
+    }
+
+    @Test
+    fun `encode rejects image dimensions outside u32 with ProtocolException`() {
+        for ((w, h) in listOf(-1L to 1L, 1L to -1L, 4_294_967_296L to 1L, 1L to 4_294_967_296L, Long.MAX_VALUE to 0L)) {
+            assertFailsWith<ProtocolException>("$w x $h") {
+                ClipboardCodec.encode(ClipboardMessage(ClipboardContent.Image("x", w, h), 1, null))
+            }
+        }
+    }
+
+    @Test
+    fun `writeMessage throws ProtocolException and writes nothing for an invalid or oversized message`() {
+        val out = ByteArrayOutputStream()
+        assertFailsWith<ProtocolException> {
+            ClipboardCodec.writeMessage(out, ClipboardMessage(ClipboardContent.Text("a"), -1, null))
+        }
+        assertFailsWith<ProtocolException> {
+            ClipboardCodec.writeMessage(out, ClipboardMessage(ClipboardContent.Text("a".repeat(10_000_000)), 1, null))
+        }
+        assertEquals(0, out.size())
+    }
+
+    // --- lone surrogates -----------------------------------------------------------------------
+
+    @Test
+    fun `unpaired surrogates are replaced by U+FFFD on encode, in every string`() {
+        val m = ClipboardMessage(ClipboardContent.Text("a\uD800b\uDC00c\uD83C\uDF89d\uD800"), 1, "id\uDFFF")
+        val body = ClipboardCodec.encodeBody(m).toString(Charsets.UTF_8)
+        assertEquals(
+            "{\"content\":{\"Text\":\"a\uFFFDb\uFFFDc\uD83C\uDF89d\uFFFD\"},\"timestamp\":1,\"client_id\":\"id\uFFFD\"}",
+            body,
+        )
+        val html = ClipboardCodec.encodeBody(ClipboardMessage(ClipboardContent.Html("\uD800", "\uDC00\uD800"), 1, null))
+        assertEquals(
+            "{\"content\":{\"Html\":{\"html\":\"\uFFFD\",\"text\":\"\uFFFD\uFFFD\"}},\"timestamp\":1,\"client_id\":null}",
+            html.toString(Charsets.UTF_8),
+        )
+        val image = ClipboardCodec.encodeBody(ClipboardMessage(ClipboardContent.Image("\uD800", 1, 1), 1, null))
+        assertTrue("\"data\":\"\uFFFD\"" in image.toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun `valid surrogate pairs survive encode untouched`() {
+        val m = ClipboardMessage(ClipboardContent.Text("\uD83C\uDF89\uD83C\uDF89"), 1, null)
+        assertEquals(m, roundTrip(m))
+    }
+
+    // --- content must hold exactly one variant -------------------------------------------------
+
+    @Test
+    fun `content must hold exactly one non-null variant and nothing else`() {
+        val bad = listOf(
+            """{"content":{},"timestamp":1}""",
+            """{"content":null,"timestamp":1}""",
+            """{"content":{"Text":null},"timestamp":1}""",
+            """{"content":{"Text":"a","Html":null},"timestamp":1}""",
+            """{"content":{"Text":"a","Text":"b"},"timestamp":1}""",
+            """{"content":{"Text":"a","Video":1},"timestamp":1}""",
+            """{"content":{"Text":"a","Image":{"data":"x","width":1,"height":1}},"timestamp":1}""",
+            """{"content":{"text":"a"},"timestamp":1}""",
+            """{"content":"Text","timestamp":1}""",
+            """{"content":["Text","a"],"timestamp":1}""",
+            """{"content":{"Text":["a"]},"timestamp":1}""",
+            """{"content":{"Image":"x"},"timestamp":1}""",
+            """{"content":{"Html":["x"]},"timestamp":1}""",
+        )
+        for (json in bad) assertFailsWith<ProtocolException>(json) { decodeJson(json) }
+    }
+
+    @Test
+    fun `trailing data after the object is rejected`() {
+        assertFailsWith<ProtocolException> { decodeJson("""{"content":{"Text":"a"},"timestamp":1} x""") }
+        assertFailsWith<ProtocolException> { decodeJson("""{"content":{"Text":"a"},"timestamp":1}{}""") }
+    }
+
+    @Test
+    fun `decode errors name the failed rule or field`() {
+        fun messageOf(json: String): String = assertFailsWith<ProtocolException> { decodeJson(json) }.message.orEmpty()
+        assertTrue("missing required field(s) 'content'" in messageOf("""{"timestamp":1}"""))
+        assertTrue("'timestamp'" in messageOf("""{"content":{"Text":"a"}}"""))
+        assertTrue("field 'timestamp' must be an integer literal" in messageOf("""{"content":{"Text":"a"},"timestamp":1e2}"""))
+        assertTrue("field 'Image.width' must be an integer literal" in messageOf(
+            """{"content":{"Image":{"data":"x","width":"1","height":1}},"timestamp":1}""",
+        ))
+        assertTrue("field 'Image.height' must be between 0 and 4294967295" in messageOf(
+            """{"content":{"Image":{"data":"x","width":1,"height":4294967296}},"timestamp":1}""",
+        ))
+        assertTrue("'content' must have exactly one variant, found none" in messageOf("""{"content":{},"timestamp":1}"""))
+        assertTrue("'content' must have exactly one variant" in messageOf("""{"content":{"Text":"a","Html":{"html":"b"}},"timestamp":1}"""))
+        assertTrue("'timestamp' must be non-negative" in messageOf("""{"content":{"Text":"a"},"timestamp":-1}"""))
+        assertTrue("not valid UTF-8" in assertFailsWith<ProtocolException> {
+            ClipboardCodec.decodeBody(byteArrayOf('{'.code.toByte(), 0xC3.toByte(), 0x28))
+        }.message.orEmpty())
+        assertTrue("malformed JSON" in messageOf("{not json"))
+    }
+
+    /** Peer-controlled text that must never come back out of an exception. */
+    private val sentinel = "SECRETSENTINEL"
+
+    private fun assertNoLeak(e: Throwable, label: String) {
+        assertEquals(null, e.cause, "$label: cause")
+        assertTrue(sentinel !in e.message.orEmpty(), "$label: message")
+        assertTrue(sentinel !in e.toString(), "$label: toString")
+        assertTrue(sentinel !in e.stackTraceToString(), "$label: stack trace")
+        assertTrue(e.suppressed.isEmpty(), "$label: suppressed")
+    }
+
+    @Test
+    fun `no decode error carries input`() {
+        // kotlinx puts the whole frame in line 2 of its messages and echoes unknown key names; neither the
+        // message nor the cause (including its own cause chain, printed as "Caused by:") may carry it.
+        val s = sentinel
+        val bodies = listOf(
+            """{"content":{"Text":"$s"},"timestamp":"oops"}""", // text + bad timestamp
+            """{"content":{"Text":"$s"},"timestamp":1.5}""",
+            """{"content":{"Text":"$s"},"timestamp":1e2}""", // second numeric pass
+            """{"content":{"Text":"$s"},"timestamp":-1}""",
+            """{"content":{"Text":"$s"},"timestamp":99999999999999999999999}""",
+            """{"content":{"Text":"$s"},"timestamp":$s}""",
+            """{"content":{"$s":"x"},"timestamp":1}""", // unknown variant tag
+            """{"content":{"Text":"a","$s":1},"timestamp":1}""", // extra key in content
+            """{"content":{"Text":"a"},"timestamp":1,"$s":[}""", // unknown key, broken skipped value
+            """{"content":{"Text":"a"},"timestamp":1,"$s":"unterminated}""",
+            """{"content":{"Image":{"data":"$s","width":"1","height":1}},"timestamp":1}""", // image data + bad dim
+            """{"content":{"Image":{"data":"$s","width":4294967296,"height":1}},"timestamp":1}""",
+            """{"content":{"Image":{"data":"$s","width":1}},"timestamp":1}""", // missing field
+            """{"content":{"Html":{"html":"<b>$s</b>","text":null}},"timestamp":1}""",
+            """{"content":{"Html":{"html":"$s","text":5}},"timestamp":1}""",
+            """{"content":{"Text":"a"},"timestamp":"x","client_id":"$s"}""",
+            """{"content":{"Text":"a"},"timestamp":1,"client_id":{"$s":1}}""",
+            """{"content":{"Text":"a"},"timestamp":1,"client_id":["$s"]}""",
+            """{"content":{"Text":"$s","Html":{"html":"$s"}},"timestamp":1}""", // two variants
+            """{"content":{"Text":"$s","Text":"$s"},"timestamp":1}""",
+            """{"content":"$s","timestamp":1}""",
+            """{"content":["$s"],"timestamp":1}""",
+            """{"content":{"Text":"$s"},"timestamp":1} $s""", // trailing data
+            """{"content":{"Text":"$s"},"timestamp":1,""", // truncated
+            """{"content":{"Text":"$s""",
+            """{"content":{"Text":"$s\q"},"timestamp":1}""", // bad escape
+            """{'content':{'Text':'$s'},'timestamp':1}""",
+            """{"timestamp":1,"client_id":"$s"}""",
+            s,
+        )
+        for (json in bodies) {
+            assertNoLeak(assertFailsWith<ProtocolException>(json) { decodeJson(json) }, json)
+        }
+        // Invalid UTF-8 right next to the sentinel.
+        val tail = "\"},\"timestamp\":1}".toByteArray()
+        val invalid = """{"content":{"Text":"$s""".toByteArray() + byteArrayOf(0xC3.toByte(), 0x28) + tail
+        assertNoLeak(assertFailsWith<ProtocolException> { ClipboardCodec.decodeBody(invalid) }, "invalid UTF-8")
+        // Truncated frame bodies: the failure is EOF, whose message has sizes only.
+        val frame = ClipboardCodec.encode(ClipboardMessage(ClipboardContent.Text(s), 1, s))
+        assertNoLeak(assertFailsWith<EOFException> { ClipboardCodec.readMessage(ByteArrayInputStream(frame.copyOf(frame.size - 3))) }, "EOF")
+    }
+
+    @Test
+    fun `no encode error carries input`() {
+        val s = sentinel
+        val bad = listOf(
+            ClipboardMessage(ClipboardContent.Text(s), -1, s),
+            ClipboardMessage(ClipboardContent.Image(s, -1, 1), 1, s),
+            ClipboardMessage(ClipboardContent.Image(s, 1, 4_294_967_296L), 1, s),
+            ClipboardMessage(ClipboardContent.Text(s.repeat(1_000_000)), 1, s), // over the size limit
+        )
+        for (m in bad) assertNoLeak(assertFailsWith<ProtocolException> { ClipboardCodec.encode(m) }, m.toString().take(60))
+    }
+
+    @Test
+    fun `documented leniencies of the decoder`() {
+        // Keep in sync with the KDoc of ClipboardCodec.decodeBody: serde rejects each of these.
+        assertEquals(2L, decodeJson("""{"content":{"Text":"a"},"timestamp":1,"timestamp":2}""").timestamp)
+        assertEquals(ClipboardContent.Text("a\tb"), decodeJson("{\"content\":{\"Text\":\"a\tb\"},\"timestamp\":1}").content)
+        assertEquals(ClipboardContent.Text("a\uD800"), decodeJson("""{"content":{"Text":"a\ud800"},"timestamp":1}""").content)
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"},"timestamp":01}""").timestamp)
+        assertEquals(0L, decodeJson("""{"content":{"Text":"a"},"timestamp":-0}""").timestamp)
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"},"timestamp":1,"x":[1,,2]}""").timestamp)
+        // A missing comma between members is accepted at every object level (serde rejects it).
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"} "timestamp":1}""").timestamp)
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"},"timestamp":1 "client_id":"c"}""").timestamp)
+        assertEquals(
+            ClipboardContent.Image("d", 1, 2),
+            decodeJson("""{"content":{"Image":{"data":"d" "width":1 "height":2}},"timestamp":1}""").content,
+        )
+        assertEquals(
+            ClipboardContent.Html("h", "t"),
+            decodeJson("""{"content":{"Html":{"html":"h" "text":"t"}},"timestamp":1}""").content,
+        )
+        assertEquals(1L, decodeJson("""{"content":{"Text":"a"},"timestamp":1,"x":{"a":1 "b":2}}""").timestamp)
+        // Duplicate keys: last wins in the top-level object, in Image and in Html, and for a repeated top-level
+        // `content`. Only a repeated or extra variant key INSIDE `content` is rejected (see the test below).
+        assertEquals(ClipboardContent.Text("b"), decodeJson("""{"content":{"Text":"a"},"content":{"Text":"b"},"timestamp":1}""").content)
+        assertEquals(
+            ClipboardContent.Image("d2", 3, 4),
+            decodeJson("""{"content":{"Image":{"data":"d","data":"d2","width":1,"width":3,"height":4}},"timestamp":1}""").content,
+        )
+        assertEquals(
+            ClipboardContent.Html("h2", "t2"),
+            decodeJson("""{"content":{"Html":{"html":"h","html":"h2","text":"t","text":"t2"}},"timestamp":1}""").content,
+        )
+        assertEquals("c2", decodeJson("""{"content":{"Text":"a"},"timestamp":1,"client_id":"c","client_id":"c2"}""").clientId)
     }
 }

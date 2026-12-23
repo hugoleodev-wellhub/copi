@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kotlin.serialization)
 }
 
 java {
@@ -27,4 +28,7 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // Small on purpose: the largest legitimate frame is 10 MB, so a decoder that materialises
+    // ignored data (e.g. a JsonElement per array element) runs out of memory and fails the tests.
+    maxHeapSize = "256m"
 }
