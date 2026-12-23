@@ -65,25 +65,49 @@ to be running and connected: start it from the app first.
 
 - **Quick Settings tile "Send clipboard".** Swipe down twice to open the Quick Settings panel, tap the pencil
   (edit), and drag **Send clipboard** into the active tiles. Copy some text anywhere, open the panel and tap
-  the tile: the panel closes and a "Sent to PC" toast confirms (or says what went wrong: "Not connected — start
-  copi sync first", "Clipboard is empty", "Clipboard has no text to send", "Too large to send", "Couldn't
-  send"). The tile is lit while the sync session is connected and dim otherwise (the subtitle says
+  the tile: the panel closes and a "Sent to PC (N characters)" toast confirms (or says what went wrong: "Not
+  connected — start copi sync first", "Clipboard is empty", "Clipboard has no text to send", "Clipboard is
+  marked sensitive — use Share to send it", "Too large to send", "Couldn't send"). The tile is lit while the sync session is connected and dim otherwise (the subtitle says
   "Connected" or "Not connected"). It does not start the sync service (Android 12+ does not let a
-  foreground service start from the background); when not connected, a tap still works and just says so.
+  foreground service start from the background); when not connected, a tap just says so and does not read
+  the clipboard at all. Only the clip's own text is sent: a clip that is a file or other URI (say, a text file
+  copied in a file manager) is refused as "no text to send", never read.
+- **Sensitive clips are refused by the tile.** Password managers mark what they copy as sensitive (the
+  `android.content.extra.IS_SENSITIVE` extra, Android 13+). The tile has no confirmation step, so it refuses
+  such a clip with "Clipboard is marked sensitive — use Share to send it". Share is not affected: it always
+  asks first. Managers that do not set the flag, and Android versions before 13, are not covered.
 - **Share target "copi (send to PC)".** In any app, **Share**, then pick **copi (send to PC)**. A small dialog
-  shows the first 200 characters of the text and how long it is; **Send** transmits it, **Cancel** (or Back, or
+  shows the first 1000 characters of the text and a summary of the whole text (number of characters and lines,
+  how many invisible characters, how much is not shown); **Send** transmits it, **Cancel** (or Back, or
   a tap outside) sends nothing. Only plain text is accepted.
 - **Why sharing needs one confirmation tap, on purpose.** A share target has to be visible to other apps, so
   any app on the phone can open it with text of its own. If it sent without asking, a malicious app could
   silently put text on your PC's clipboard, where the next paste would run or send it (paste-jacking). The
   confirmation, with a preview of what would be sent, is what stops that; it costs one extra tap per share.
-  The preview is one line with control characters and text-direction overrides removed, so what an app
-  writes cannot disguise itself. The tile has no such step: it is not visible to other apps and sends only
-  what you have copied yourself.
+  The preview **makes invisible and multi-line content visible**: line breaks show as `⏎` (and are
+  counted), tabs as `→`, non-ASCII spaces as `·`, and every invisible or format character (zero-width
+  characters, text-direction overrides, the "tag" block used to hide ASCII, variation selectors, blank
+  fillers, control characters, private-use and unassigned code points, lone surrogates) as `▯`, each counted
+  in the summary, including those beyond the 1000 characters shown, so a hidden command on a later line is
+  flagged by the line count and "N more characters not shown". Zero-width joiners and emoji-presentation
+  selectors inside a normal emoji sequence are left alone (a joiner directly between two emoji, a selector
+  directly after one); anywhere else they are marked. **Accepted residual risk:** lookalike letters from
+  other scripts (Cyrillic "а" for Latin "a") are ordinary visible characters and are not detected, and a text
+  can contain a literal `▯` or `⏎` of its own, so trust the counts in the summary over the markers. The
+  preview is a safeguard against hidden content, not a guarantee that text reads the way it was meant.
+- **The tile is less protected than Share.** It sends whatever is on the clipboard
+  at the moment of the tap, with no confirmation and no preview; the confirmation exists only for Share. The
+  tile itself is not reachable by other apps, but any app can write the clipboard from the background on
+  Android 10+ (see below), so a malicious app can plant text right before you tap. That risk is accepted for
+  an explicit tap; the "Sent to PC (N characters)" toast is there so a length you did not expect gets noticed.
+  Use Share when the text matters.
 - **Limit.** A message can be at most 10,000,000 bytes on the wire (the protocol limit); a text whose
   character count alone is over that is refused up front with "Too large to send", without being copied. A
   share also passes through an Android IPC call with a smaller buffer (around 1 MB), so very long text may
-  never reach the share dialog; use the tile for those.
+  never reach the share dialog. The clipboard the tile reads travels over the same kind of IPC, so it has a
+  similar limit; neither was tried beyond the sizes listed under "What was verified". A text whose character
+  count is under the limit but whose UTF-8 form is over it (for example 4 million euro signs) is also
+  reported as "Too large to send".
 - **A message sent from the phone does not come back to it.** The server broadcasts every message to all
   clients, the sender included, and the app drops those carrying its own client id (the tile and the share
   target use the same id as the running service).
@@ -157,11 +181,16 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   or connection and reconnects immediately; this is how a half-open connection on a dead network is
   noticed.
 - **`send(message)`**: phone to PC direction, thread-safe, one frame at a time. Returns `Sent`,
-  `NotConnected` (nothing is queued) or `Failed`. It has no write timeout, so call it off the UI thread.
-  A message whose strings alone are longer than the frame limit is rejected by the codec before any copy
-  is made (`ProtocolException`, so `Failed`), so a huge text cannot run the process out of memory.
-- **`SendPolicy` and `Preview`**: the pure decisions behind the tile and share target (is this text sendable,
-  what does a `SendResult` mean for the user, the single-line surrogate-safe excerpt the share dialog shows).
+  `NotConnected` (nothing is queued), `TooLarge` (the encoded message exceeds the frame limit; the connection
+  is untouched) or `Failed` (another framing problem, or the write failed and the connection is dropped). It
+  has no write timeout, so call it off the UI thread. A message whose strings alone are longer than the frame
+  limit is rejected by the codec before any copy is made (`MessageTooLargeException`, so `TooLarge`), so a
+  huge text cannot run the process out of memory.
+- **`SendPolicy`, `ClipTextDecision`, `OutgoingMessage` and `Preview`**: the pure decisions behind the tile
+  and share target: is this text sendable and what does a `SendResult` mean for the user; what the tile does
+  with the clipboard's first item (raw text only, never a URI, refuse sensitive clips); the text message the
+  phone sends (the session's own client id and a seconds timestamp, which echo suppression depends on); and
+  the `PreviewResult` the share dialog shows (code-point based excerpt with markers and counts).
 - **`stop()`**: idempotent, closes the socket, then waits up to 2 s for the worker thread (a DNS lookup
   cannot be interrupted, so it may still be finishing; the thread is a daemon and exits when it returns),
   delivers `Stopped` exactly once and nothing after it. Call it off the main thread, as the app does.
@@ -176,7 +205,7 @@ Since Android 10 (API 29, hence `minSdk` 29) apps in the background cannot read 
 in focus (or the default keyboard) can. So phone to PC sync cannot watch the clipboard: the user triggers it
 explicitly, with the Quick Settings tile or the share target. A tile cannot read the clipboard itself either,
 so tapping it opens a transparent, non-exported activity (`SendClipboardActivity`) that reads the clipboard
-once its window has focus, sends it, shows the toast and closes at once (no animation, not in Recents). Writing
+once its window has focus (only when sync is connected), sends it, shows the toast and closes at once (no animation, not in Recents). Writing
 the clipboard is allowed without focus, so PC to phone sync needs no special permission; the foreground service
 only keeps the socket alive.
 
@@ -190,7 +219,8 @@ only keeps the socket alive.
 - **Permissions**: `INTERNET`, `ACCESS_NETWORK_STATE` (network-change callbacks), `FOREGROUND_SERVICE`,
   `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS` (Android 13+, runtime).
 - **Process-wide seam**: `SyncHub` holds the running `SyncSession` together with its client id; the tile and
-  the share target call `SyncHub.sendText(text)` (returns `NotConnected` when the service is off). It blocks
+  the share target call `SyncHub.sendText(text)` (returns `NotConnected` when the service is off), which
+  builds the message with `OutgoingMessage.text`. It blocks
   on the socket, so `ClipSender` runs it on a short-lived worker thread and reports the outcome as a toast.
   Anything that goes wrong while sending, including running out of memory for a very large text, ends as
   "Couldn't send" rather than a crash.
@@ -199,13 +229,22 @@ only keeps the socket alive.
   device is locked.
 - Clipboard content is never logged, shown in a toast or kept; debug logs carry only the kind and length of what
   was read, written or sent.
-- **What was verified, and what was not.** Both entry points were exercised end to end on one Android 17
-  (API 37) emulator against a relay-only copi server: the tile (clipboard text arrives on the PC, the tile
-  follows the connection, "Not connected" and "Clipboard is empty" are reported), the share dialog (Cancel
-  sends nothing, Send does, via the system share chooser too), text of about 700,000 characters through the
-  tile, 95,000 characters through the share, reconnecting after the server restarts, Stop from the
-  notification, and that the tile's activity cannot be started from outside. Not tried: Android versions
-  below 17 (the API 29 to 33 `Intent` overload of `startActivityAndCollapse` is untested), real devices,
-  vendor-modified Quick Settings, a clipboard or share of several megabytes (Android's own limit on IPC
-  size stops those before they reach the app; the 10 MB protocol limit is covered by unit tests only), and
-  the lock-screen path of the tile.
+- **What was verified, and what was not.** The first version of both entry points was exercised end to end on
+  one Android 17 (API 37) emulator against a relay-only copi server: the tile (clipboard text arrives on the
+  PC, the tile follows the connection, "Not connected" and "Clipboard is empty" are reported), the share
+  dialog (Cancel sends nothing, Send does, via the system share chooser too), text of about 700,000 characters
+  through the tile, 95,000 characters through the share, reconnecting after the server restarts, Stop from the
+  notification, and that the tile's activity cannot be started from outside. The later changes (code-point
+  preview with markers and summary, the tile not reading the clipboard while disconnected, the character
+  count in the toast) were re-checked the same way on a throwaway emulator.
+
+  **Not verified:** Android versions below 17 (the API 29 to 33 `Intent` overload of
+  `startActivityAndCollapse` is untested); real devices; vendor-modified Quick Settings; the first clipboard
+  read on OEM devices (some may ask for or restrict clipboard access); a clipboard or share of several
+  megabytes (Android's own limit on IPC size stops those before they reach the app; the 10 MB protocol limit
+  is covered by unit tests only); the lock-screen path of the tile; tapjack protection with a real overlay
+  (`filterTouchesWhenObscured` on the dialog buttons is set but was never tried against an overlaying app);
+  screen rotation while the share dialog is open; the sensitive flag (no way to set it from `adb`; the
+  decision is covered by `:sync` unit tests, the extra's key was checked against the SDK's `android.jar`);
+  URI-backed clips (likewise only in `:sync` unit tests of the pure decision, never with a real file
+  manager).
