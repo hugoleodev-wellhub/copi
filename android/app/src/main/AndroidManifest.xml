@@ -40,6 +40,24 @@
                 android:value="Long-lived TCP connection to a user-configured clipboard sync server, kept open for as long as the user leaves sync switched on (no time limit applies)." />
         </service>
 
+        <!-- Share target for plain text. Exported because share targets must be; any app can therefore start
+             it, so it only ever shows a confirmation (preview, Send / Cancel) and sends nothing by itself.
+             It reads EXTRA_TEXT and nothing else. -->
+        <activity
+            android:name=".ShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_label"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Copi.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <!-- Opened by the Quick Settings tile to read the clipboard (needs window focus) and send it.
              Not exported: reads no extras, and only this app can start it. -->
         <activity

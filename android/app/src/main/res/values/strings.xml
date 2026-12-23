@@ -46,6 +46,13 @@
     <string name="tile_label">Send clipboard</string>
     <string name="tile_connected">Connected</string>
     <string name="tile_not_connected">Not connected</string>
+    <string name="share_label">copi (send to PC)</string>
+    <string name="share_confirm_title">Send to your PC?</string>
+    <string name="share_send">Send</string>
+    <plurals name="share_length">
+        <item quantity="one">%1$,d character</item>
+        <item quantity="other">%1$,d characters</item>
+    </plurals>
     <string name="send_sent">Sent to PC</string>
     <string name="send_not_connected">Not connected — start copi sync first</string>
     <string name="send_empty">Clipboard is empty</string>
