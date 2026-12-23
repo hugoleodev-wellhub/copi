@@ -95,6 +95,28 @@ class LatestWinsTest {
     }
 
     @Test
+    fun `a value offered right after the drain took its own is not stranded`() {
+        // Pins the order inside the drain: the flag must be reset BEFORE the value is taken. If it were
+        // reset after, a producer offering in between would see the flag still set, schedule nothing, and
+        // its value would sit unconsumed until some later offer.
+        val seen = CopyOnWriteArrayList<Int>()
+        lateinit var racing: LatestWins<Int>
+        var injected = false
+        racing = LatestWins(executor::execute, { seen += it }, afterTake = {
+            if (!injected) {
+                injected = true
+                racing.offer(2) // the producer that slips in between the drain's take and its consume
+            }
+        })
+
+        racing.offer(1)
+        executor.runAll()
+
+        assertEquals(listOf(1, 2), seen.toList(), "the value offered after the take was stranded")
+        assertEquals(2, executor.scheduled, "the late offer must have scheduled its own drain")
+    }
+
+    @Test
     fun `a consumer that throws ends that drain only`() {
         val calls = AtomicInteger()
         val failing = LatestWins<Int>(executor::execute) {

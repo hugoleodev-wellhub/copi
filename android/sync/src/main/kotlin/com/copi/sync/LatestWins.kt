@@ -23,18 +23,26 @@ import java.util.concurrent.atomic.AtomicReference
  * @param execute schedules a runnable on the consumer thread; must not run it inline while holding locks
  *   that [offer] callers hold
  * @param consume receives the latest offered value; an exception it throws ends that drain only
+ * @param afterTake internal test seam, run by each drain right after it has taken the pending value and
+ *   before it calls [consume]; lets a test place an [offer] in the narrow window that the drain's
+ *   reset-the-flag-before-taking order exists to protect
  */
-public class LatestWins<T : Any>(
+public class LatestWins<T : Any> internal constructor(
     private val execute: (Runnable) -> Unit,
     private val consume: (T) -> Unit,
+    private val afterTake: () -> Unit,
 ) {
+    public constructor(execute: (Runnable) -> Unit, consume: (T) -> Unit) : this(execute, consume, {})
+
     private val pending = AtomicReference<T?>(null)
     private val drainScheduled = AtomicBoolean(false)
     private val drain = Runnable {
         // Reset first: a value offered from here on must be able to schedule a new drain, because the
         // value taken below may already have been consumed by the time it is stored.
         drainScheduled.set(false)
-        pending.getAndSet(null)?.let(consume)
+        val value = pending.getAndSet(null)
+        afterTake() // test seam: lets a test offer at exactly this point, between taking the value and consuming it
+        value?.let(consume)
     }
 
     /** Stores [value] as the one to consume next and makes sure a drain is scheduled. Never blocks. */
