@@ -29,7 +29,10 @@ internal object SyncHub {
         /** Clips received but not written because the system refused them (typically too large). */
         val writeFailures: Int = 0,
         val failure: Failure? = null,
-    )
+    ) {
+        /** The service runs and its session has a live connection. */
+        val connected: Boolean get() = running && state is SyncState.Connected
+    }
 
     fun interface Listener {
         fun onStatus(status: Status)

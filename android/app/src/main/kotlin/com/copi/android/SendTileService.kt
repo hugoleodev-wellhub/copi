@@ -6,7 +6,6 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import com.copi.sync.SyncState
 
 /**
  * The "Send clipboard" Quick Settings tile.
@@ -64,7 +63,7 @@ class SendTileService : TileService() {
 
     private fun refresh(status: SyncHub.Status) {
         val tile = qsTile ?: return
-        val connected = status.running && status.state is SyncState.Connected
+        val connected = status.connected
         tile.state = if (connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = getString(R.string.tile_label)
         tile.subtitle = getString(if (connected) R.string.tile_connected else R.string.tile_not_connected)

@@ -21,6 +21,12 @@ public enum class SendOutcome {
     /** Too large for a frame (see [ClipboardCodec.MAX_FRAME_LENGTH]), by char count or once encoded. */
     TOO_LARGE,
 
+    /**
+     * The clipboard is marked sensitive (typically copied from a password manager) and the tile has no
+     * confirmation step, so it refuses. Share, which always confirms, is not affected.
+     */
+    SENSITIVE,
+
     /** The message could not be framed, or the write or the system failed. */
     FAILED,
 }

@@ -71,12 +71,16 @@
         <item quantity="one">%1$,d more character not shown</item>
         <item quantity="other">%1$,d more characters not shown</item>
     </plurals>
-    <string name="send_sent">Sent to PC</string>
+    <plurals name="send_sent">
+        <item quantity="one">Sent to PC (%1$,d character)</item>
+        <item quantity="other">Sent to PC (%1$,d characters)</item>
+    </plurals>
     <string name="send_not_connected">Not connected — start copi sync first</string>
     <string name="send_empty">Clipboard is empty</string>
     <string name="send_not_text">Clipboard has no text to send</string>
     <string name="send_nothing_shared">Nothing to send</string>
     <string name="send_shared_not_text">Only plain text can be sent</string>
     <string name="send_too_large">Too large to send (the limit is 10 MB)</string>
+    <string name="send_sensitive">Clipboard is marked sensitive — use Share to send it</string>
     <string name="send_failed">Couldn\'t send</string>
 </resources>
