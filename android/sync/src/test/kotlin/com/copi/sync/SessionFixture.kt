@@ -17,7 +17,7 @@ abstract class SessionFixture {
         config: SyncConfig = config(server.port),
         backoff: Backoff = fastBackoff(),
         socketFactory: () -> Socket = { Socket() },
-        resolver: (String) -> InetAddress = { InetAddress.getByName(it) },
+        resolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).asList() },
         clock: () -> Long = { System.nanoTime() / 1_000_000 },
         readFrame: (InputStream) -> ClipboardMessage = ClipboardCodec::readMessage,
     ): SyncSession = SyncSession(

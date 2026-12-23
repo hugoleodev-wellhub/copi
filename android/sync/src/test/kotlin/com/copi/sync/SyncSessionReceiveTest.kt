@@ -95,7 +95,7 @@ class SyncSessionReceiveTest : SessionFixture() {
         val lookups = AtomicInteger()
         session(resolver = {
             if (lookups.incrementAndGet() == 1) throw UnknownHostException(it)
-            InetAddress.getByName("127.0.0.1")
+            listOf(InetAddress.getByName("127.0.0.1"))
         }).start()
 
         val failed = recorder.awaitState<SyncState.Disconnected>()
