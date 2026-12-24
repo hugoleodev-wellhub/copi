@@ -118,4 +118,11 @@ class SyncSessionDeadlineTest : SessionFixture() {
         assertFailsWith<IllegalArgumentException> { config(1, frameBytesPerSecond = 0) }
         assertFailsWith<IllegalArgumentException> { config(1, frameTimeoutMs = 0) }
     }
+
+    @Test
+    fun `a non-positive connect timeout is rejected`() {
+        // Socket.connect treats 0 as "wait forever", which would defeat the per-cycle budget.
+        assertFailsWith<IllegalArgumentException> { SyncConfig("127.0.0.1", 1, "c", connectTimeoutMs = 0) }
+        assertFailsWith<IllegalArgumentException> { SyncConfig("127.0.0.1", 1, "c", connectTimeoutMs = -1) }
+    }
 }

@@ -125,8 +125,10 @@ Things to know:
   protocol's 10 MB maximum can also exceed a small device's memory; the connection is then dropped
   ("frame too large for this device") and re-opened.
 - **It keeps reconnecting.** The service never gives up while it runs: a dead server, a lost network or a
-  half-open connection is retried with a growing delay (1 s up to 60 s), and a change of network triggers an
-  immediate retry.
+  half-open connection is retried with a growing delay (1 s up to 60 s). Some events skip the wait and
+  reconnect at once (see "The `:sync` module" below): the default network becoming available or being lost
+  (Wi-Fi to cellular, coming back online), a VPN (such as Tailscale) coming up or going down, and tapping Start
+  while the phone is offline (the first network that appears counts).
 - **Battery / Doze.** The app does not ask for a battery-optimisation exemption, and deep Doze and long
   screen-off periods have not been tested. Expect clips to sometimes arrive late while the screen is off, and
   some vendors' battery savers kill foreground services outright; if the connection keeps dying, exempt Copi in
@@ -164,7 +166,15 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   whose `client_id` equals ours are dropped, like the Rust client does; messages without one are delivered.
   `ClientId.generate()` makes `android-<16 hex digits>`, purely random (no device identifiers).
 - **Connecting**: host resolved on every attempt (Tailscale IP or MagicDNS name, a failed lookup is never
-  cached), 10 s connect timeout, `TCP_NODELAY` and keep-alive on.
+  cached), 10 s connect timeout per address, `TCP_NODELAY` and keep-alive on.
+- **Several addresses**: a name can resolve to more than one address (`InetAddress.getAllByName`), say IPv6
+  first while the server only listens on IPv4 (the default bind of `copi server`). Each cycle tries the
+  addresses in the resolver's order, at most 4, until one connects, and `Connected` shows the one that did.
+  The cycle has a budget of twice the connect timeout (20 s), counted from the first attempt: each attempt
+  gets the connect timeout or what is left of the budget, whichever is smaller, and no attempt starts once it
+  is spent. A refused address costs almost nothing, one that never answers costs up to 10 s, and dead addresses
+  can never stall a cycle for more than 20 s. When none connects, the reason is the last failure's and the
+  backoff applies; the next cycle resolves again.
 - **Timeouts**: waiting for a frame has no timeout (an idle server sends nothing, there are no
   heartbeats). Once the first byte of a frame arrives, the whole frame must arrive within 30 s plus 1 s per
   64,000 bytes it announces (`SyncConfig.frameTimeoutMs` and `frameBytesPerSecond`; a 10 MB frame gets about
@@ -177,9 +187,24 @@ server alive on its own worker thread and reports through a `SyncListener` (`onM
   20% of random jitter. It restarts at 1 s after a connection that lasted 10 s or more, after any frame
   received, and after `nudge()`. EOF, I/O errors and decode errors (`ProtocolException`: the stream may be
   out of sync, so no resync is attempted) all end the connection and lead to a reconnect.
-- **`nudge()`**: to be called on "network available" and "network lost" (`SyncService` does). It aborts the current attempt
-  or connection and reconnects immediately; this is how a half-open connection on a dead network is
-  noticed.
+- **`nudge()`**: aborts the current attempt or connection (also the rest of a multi-address sequence) and
+  reconnects immediately with a fresh backoff; this is how a half-open connection on a dead network is
+  noticed. `SyncService` calls it for these events, decided by `NetworkEventGate` (pure logic, unit-tested):
+
+  | Event | Nudges? |
+  | --- | --- |
+  | default network available, none existed when sync started (started offline) | yes, the first one |
+  | default network available, one existed when sync started | the first is the platform's replay of the current network and is ignored; later ones (Wi-Fi to cellular, back online) nudge |
+  | default network lost | yes |
+  | VPN available / lost (a second callback for the VPN transport) | yes; the replay of a VPN that was already up when sync started is ignored, a VPN that comes up later nudges |
+  | the same kind again within 1 s of its last nudge | no (debounce per kind; kinds are independent, so a burst of 50 events costs at most one nudge per kind per second) |
+
+  The default-network callback can already see a VPN that becomes the default network; the VPN callback
+  covers one that does not, which matters because the server address is usually a Tailscale one. Both use
+  `ACCESS_NETWORK_STATE`, already declared: no new permission. The Android reference does not say whether an
+  already-present network is replayed as `onAvailable` on registration; the app records what existed at
+  registration and ignores only that one event. If the guess is wrong, that event is a genuine one (see
+  "Not verified" below).
 - **`send(message)`**: phone to PC direction, thread-safe, one frame at a time. Returns `Sent`,
   `NotConnected` (nothing is queued), `TooLarge` (the encoded message exceeds the frame limit; the connection
   is untouched) or `Failed` (another framing problem, or the write failed and the connection is dropped). It
@@ -216,7 +241,7 @@ only keeps the socket alive.
   then requires the service to stop. `specialUse` has no such timeout; its justification is declared in the
   manifest (`PROPERTY_SPECIAL_USE_FGS_SUBTYPE`), and Google Play would review it, which is irrelevant for a
   sideloaded app. If the app is ever published on Play, revisit this.
-- **Permissions**: `INTERNET`, `ACCESS_NETWORK_STATE` (network-change callbacks), `FOREGROUND_SERVICE`,
+- **Permissions**: `INTERNET`, `ACCESS_NETWORK_STATE` (the default-network and VPN callbacks), `FOREGROUND_SERVICE`,
   `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS` (Android 13+, runtime).
 - **Process-wide seam**: `SyncHub` holds the running `SyncSession` together with its client id; the tile and
   the share target call `SyncHub.sendText(text)` (returns `NotConnected` when the service is off), which
@@ -237,6 +262,27 @@ only keeps the socket alive.
   notification, and that the tile's activity cannot be started from outside. The later changes (code-point
   preview with markers and summary, the tile not reading the clipboard while disconnected, the character
   count in the toast) were re-checked the same way on a throwaway emulator.
+
+  The reconnect triggers were exercised on a throwaway Android 17 (API 37) emulator against a relay-only server:
+  starting sync while offline and then restoring the network reconnects within a fraction of a second of the
+  network coming back (the version before this change waited out the backoff, 5 to 9 s in the same runs); a
+  network blip while connected reconnects at once and clips flow again; and a real VPN (a minimal throwaway
+  `VpnService` app, not Tailscale) coming up and going down was reported by the VPN callback and reconnected.
+
+  **Not verified (reconnect triggers):** a real Tailscale client, or any VPN other than that test app; whether
+  a given vendor's ROM delivers the callbacks the same way; Android versions below 17 (in particular whether the
+  platform replays an existing network to a new callback the same way); a host name that really resolves to an IPv6 and an
+  IPv4 address on a device (the multi-address fallback is covered by JVM tests, one of them with real
+  `::1`/`127.0.0.1` loopback sockets, and could not be exercised on the emulator: its host is IPv4 only).
+
+  The replay handling rests on a behaviour observed on API 37 (a newly registered callback is immediately
+  given the current network), which Android's documentation does not state. It is a guess about the platform,
+  and a wrong guess costs a real event: if no replay arrives, the first genuine event is the one ignored (one
+  missed nudge; the backoff still applies). Two cases that were not tried: a VPN that does
+  not apply to this app (work-profile or per-app VPN) may be counted as present at registration while no replay
+  of it arrives, so the first real VPN-up event is ignored as if it were the replay; and a captive-portal or
+  no-internet network as the default network at start counts as "a network existed" (the app does not check
+  that it has working internet), so its replay is ignored and the move to a working network is the next event (which does nudge).
 
   **Not verified:** Android versions below 17 (the API 29 to 33 `Intent` overload of
   `startActivityAndCollapse` is untested); real devices; vendor-modified Quick Settings; the first clipboard

@@ -24,7 +24,9 @@ import kotlin.concurrent.withLock
  *
  * @property host server host name or IP (a Tailscale address or MagicDNS name); resolved again on every attempt
  * @property clientId this client's id (see [ClientId]); messages carrying it are our own echoes
- * @property connectTimeoutMs TCP connect timeout, same as the Rust client's `CONNECT_TIMEOUT`
+ * @property connectTimeoutMs TCP connect timeout for one address, same as the Rust client's `CONNECT_TIMEOUT`;
+ *   a host that resolves to several addresses is tried address by address within a budget of twice this
+ *   (see [SyncSession])
  * @property frameTimeoutMs base allowance for a frame: once its first byte has arrived, the whole frame must
  *   arrive within this plus [frameBytesPerSecond]-scaled time for the length it announces
  * @property frameBytesPerSecond the slowest sustained rate a frame may arrive at: a frame announcing `n` bytes
@@ -42,6 +44,7 @@ public data class SyncConfig(
     val healthyConnectionMs: Long = 10_000,
 ) {
     init {
+        require(connectTimeoutMs > 0) { "connectTimeoutMs must be positive" } // 0 means "wait forever" to Socket.connect
         require(frameTimeoutMs > 0) { "frameTimeoutMs must be positive" }
         require(frameBytesPerSecond > 0) { "frameBytesPerSecond must be positive" }
     }
@@ -52,6 +55,19 @@ public data class SyncConfig(
  *
  * A single worker thread (`copi-sync-N`) loops: resolve the host, connect, read frames until the
  * connection ends, wait out the [Backoff], repeat. It never gives up until [stop].
+ *
+ * **Addresses.** A host name can resolve to several addresses (a dual-stack name may list IPv6 first while
+ * the server only listens on IPv4). Each cycle resolves again and tries the addresses in the resolver's
+ * order, skipping repeats (by [InetAddress] equality, which ignores an IPv6 scope id) and trying at most
+ * [MAX_ADDRESSES], until one connects; the state reports the one that did. The rule that keeps dead addresses
+ * from stalling a cycle: the cycle has a budget of twice [SyncConfig.connectTimeoutMs], counted from
+ * the start of the first attempt (name resolution is not part of it); each attempt's timeout is
+ * [SyncConfig.connectTimeoutMs] or what is left of the budget, whichever is smaller, and no new attempt starts once
+ * the budget is spent. So a refused address costs nothing, one black hole costs up to the connect timeout, and
+ * the whole cycle never takes more than twice that (20 s by default) however many addresses are dead. If
+ * none connects, the cycle ends like a single failed attempt would, with the last failure's reason, and the
+ * backoff applies. [nudge] and [stop] abort the sequence: the socket being connected is closed and no further
+ * address is tried.
  *
  * **Receiving.** Frames are decoded with [ClipboardCodec] and handed to [SyncListener.onMessage], except
  * messages whose `client_id` equals [SyncConfig.clientId]: the server broadcasts every message to every
@@ -81,7 +97,9 @@ public data class SyncConfig(
  * be restarted; make a new one.
  *
  * @param socketFactory creates the (unconnected) socket for each attempt
- * @param resolver host name to address, called on every attempt so a failed or stale lookup is never cached
+ * @param resolver host name to its addresses in the order to try them (`InetAddress.getAllByName` in
+ *   production), called on every attempt so a failed or stale lookup is never cached; it throws
+ *   [UnknownHostException] when the name does not resolve, and an empty list counts as that
  * @param clock monotonic milliseconds, used to tell healthy connections from flapping ones
  * @param readFrame reads and decodes one frame once it has started; [ClipboardCodec.readMessage] in
  *   production, replaceable so tests can simulate a frame the heap cannot hold
@@ -91,7 +109,7 @@ public class SyncSession(
     private val listener: SyncListener,
     private val backoff: Backoff = Backoff(),
     private val socketFactory: () -> Socket = { Socket() },
-    private val resolver: (String) -> InetAddress = { InetAddress.getByName(it) },
+    private val resolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).asList() },
     private val clock: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
     private val threadFactory: ThreadFactory = DaemonThreadFactory(),
     private val logger: (String) -> Unit = {},
@@ -147,11 +165,12 @@ public class SyncSession(
     }
 
     /**
-     * Tells the session the network changed (the platform's "network available" callback, in the
-     * Android app). It aborts the current attempt or connection, if any, and reconnects right away
-     * with a fresh backoff, which also cuts a pending backoff sleep short. This is how a half-open
-     * connection on a dead network is detected without heartbeats. A "network lost" callback may call
-     * it too, at the price of one failed attempt before the backoff resumes. No-op once stopped.
+     * Tells the session the network changed (the platform's "network available" or "VPN up" callbacks, in the
+     * Android app). It aborts the current attempt or connection, if any (including the rest of a multi-address
+     * sequence), and reconnects right away with a fresh backoff, which also cuts a pending backoff sleep
+     * short. This is how a half-open connection on a dead network is detected without heartbeats. A "network
+     * lost" callback may call it too, at the price of one failed attempt before the backoff resumes. No-op
+     * once stopped.
      */
     public fun nudge() {
         lock.withLock {
@@ -227,17 +246,9 @@ public class SyncSession(
 
     /** Returns the reason the connection ended when that is not an exception; throws otherwise. */
     private fun connectAndRead(state: AttemptState): String {
-        val address = resolver(config.host)
-        val socket = socketFactory()
-        lock.withLock {
-            if (stopRequested) {
-                socket.closeQuietly()
-                return "stopped"
-            }
-            nudged = false // a nudge before this point is already satisfied by starting a fresh attempt
-            current = socket
-        }
-        socket.connect(InetSocketAddress(address, config.port), config.connectTimeoutMs)
+        val addresses = resolver(config.host)
+        if (addresses.isEmpty()) throw UnknownHostException(config.host)
+        val (socket, address) = connectToFirstReachable(addresses.distinct().take(MAX_ADDRESSES)) ?: return "stopped"
         socket.tcpNoDelay = true
         socket.keepAlive = true
 
@@ -263,6 +274,47 @@ public class SyncSession(
             emit { listener.onMessage(message) }
         }
         return "server closed the connection"
+    }
+
+    /**
+     * Connects to the first of [addresses] that accepts, within the per-cycle budget described on the class.
+     * Returns null if the session was stopped meanwhile (the socket is closed); throws the last failure when
+     * none connected, or the failure that [nudge] or [stop] caused, which the caller reads as an abort.
+     */
+    private fun connectToFirstReachable(addresses: List<InetAddress>): Pair<Socket, InetAddress>? {
+        val startNanos = System.nanoTime()
+        val budgetMs = config.connectTimeoutMs.toLong() * CYCLE_BUDGET_FACTOR
+        var lastFailure: IOException? = null
+        for ((index, address) in addresses.withIndex()) {
+            val leftMs = budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+            if (index > 0 && leftMs <= 0) break
+            val timeoutMs = if (index == 0) config.connectTimeoutMs else minOf(config.connectTimeoutMs.toLong(), leftMs).toInt()
+            val socket = socketFactory()
+            lock.withLock {
+                if (stopRequested) {
+                    socket.closeQuietly()
+                    return null
+                }
+                if (index == 0) {
+                    nudged = false // a nudge before this point is already satisfied by starting a fresh attempt
+                } else if (nudged) {
+                    socket.closeQuietly()
+                    throw checkNotNull(lastFailure) // a nudge during the previous address: abort the sequence
+                }
+                current = socket
+            }
+            try {
+                socket.connect(InetSocketAddress(address, config.port), timeoutMs)
+                return socket to address
+            } catch (e: IOException) {
+                socket.closeQuietly()
+                // Closing the socket is how nudge() and stop() interrupt a connect: that is an abort, not a
+                // dead address, so do not go on to the next one.
+                if (lock.withLock { stopRequested || nudged }) throw e
+                lastFailure = e
+            }
+        }
+        throw checkNotNull(lastFailure)
     }
 
     /** Waits up to [delayMs]; returns true if cut short by [nudge]. */
@@ -407,6 +459,12 @@ public class SyncSession(
     public companion object {
         /** Name prefix of the worker thread, e.g. for leak checks. */
         public const val THREAD_PREFIX: String = "copi-sync"
+
+        /** The most addresses one cycle tries; the rest of a longer list is ignored. */
+        public const val MAX_ADDRESSES: Int = 4
+
+        /** A cycle's connect budget, in multiples of [SyncConfig.connectTimeoutMs]. */
+        private const val CYCLE_BUDGET_FACTOR = 2
 
         /** How long [stop] waits for the worker. */
         public const val JOIN_TIMEOUT_MS: Long = 2_000
