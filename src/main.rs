@@ -6,6 +6,7 @@ use modules::clipboard::ClipboardMonitor;
 use modules::reconnect::{
     format_remaining, Action, ReconnectDeadline, RECONNECT_TIMEOUT, RETRY_INTERVAL,
 };
+use modules::relay::{describe_content, forward_client_message};
 use modules::sync::{ClipboardContent, ClipboardMessage, SyncClient, SyncServer};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,17 +80,10 @@ async fn run_server(addr: SocketAddr, relay_only: bool) -> Result<()> {
         // 只转发模式：只接收来自客户端的消息并转发，不访问剪贴板
         let receive_handle = tokio::spawn(async move {
             while let Some(message) = rx.recv().await {
-                match &message.content {
-                    ClipboardContent::Text(text) => {
-                        println!("Received clipboard content from client: text ({} bytes), relaying to other clients...", text.len());
-                    }
-                    ClipboardContent::Image { width, height, .. } => {
-                        println!("Received clipboard content from client: image ({}x{}), relaying to other clients...", width, height);
-                    }
-                    ClipboardContent::Html { html, .. } => {
-                        println!("Received clipboard content from client: html ({} bytes), relaying to other clients...", html.len());
-                    }
-                }
+                println!(
+                    "Received clipboard content from client: {}, relaying to other clients...",
+                    describe_content(&message.content)
+                );
                 // 在只转发模式下，通过 broadcast 发送给其他客户端（保留 client_id）
                 if let Err(e) = broadcast_tx.send(message) {
                     eprintln!("Failed to broadcast: {}", e);
@@ -157,30 +151,16 @@ async fn run_server(addr: SocketAddr, relay_only: bool) -> Result<()> {
                     }
                     // 接收来自客户端的消息
                     Some(message) = rx.recv() => {
-                        match &message.content {
-                            ClipboardContent::Text(text) => {
-                                println!(
-                                    "Received clipboard content from client: text ({} bytes)",
-                                    text.len()
-                                );
-                            }
-                            ClipboardContent::Image { width, height, .. } => {
-                                println!(
-                                    "Received clipboard content from client: image ({}x{})",
-                                    width, height
-                                );
-                            }
-                            ClipboardContent::Html { html, .. } => {
-                                println!(
-                                    "Received clipboard content from client: html ({} bytes)",
-                                    html.len()
-                                );
-                            }
-                        }
-                        // 更新服务器剪贴板（会同时更新 hash）
-                        if let Err(e) = clipboard.set_clipboard_content(&message.content) {
-                            eprintln!("Failed to set server clipboard: {}", e);
-                        }
+                        println!(
+                            "Received clipboard content from client: {}",
+                            describe_content(&message.content)
+                        );
+                        // 先广播给所有客户端（保留 client_id），再更新服务器剪贴板
+                        // （会同时更新 hash，所以本地监控不会再次广播）。
+                        // 服务器没有图形界面时剪贴板更新会失败，但不影响转发。
+                        forward_client_message(message, &broadcast_tx, |content| {
+                            clipboard.set_clipboard_content(content)
+                        });
                     }
                     else => break,
                 }

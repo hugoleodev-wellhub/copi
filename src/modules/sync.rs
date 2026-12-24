@@ -52,7 +52,9 @@ pub struct ClipboardMessage {
 }
 
 // Helper functions for length-prefixed message protocol
-async fn read_message<T: for<'de> Deserialize<'de>>(reader: &mut OwnedReadHalf) -> Result<T> {
+pub(crate) async fn read_message<T: for<'de> Deserialize<'de>>(
+    reader: &mut OwnedReadHalf,
+) -> Result<T> {
     // Read 4-byte length prefix (big-endian)
     let mut len_bytes = [0u8; 4];
     reader
@@ -78,7 +80,10 @@ async fn read_message<T: for<'de> Deserialize<'de>>(reader: &mut OwnedReadHalf) 
     serde_json::from_slice(&buffer).context("Failed to deserialize message")
 }
 
-async fn write_message<T: Serialize>(writer: &mut OwnedWriteHalf, message: &T) -> Result<()> {
+pub(crate) async fn write_message<T: Serialize>(
+    writer: &mut OwnedWriteHalf,
+    message: &T,
+) -> Result<()> {
     // Serialize to JSON
     let data = serde_json::to_vec(message).context("Failed to serialize message")?;
 
