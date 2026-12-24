@@ -116,6 +116,8 @@ The default listening address is `0.0.0.0:9527`. You can also specify a custom a
 copi server --addr 0.0.0.0:8080
 ```
 
+In both modes the server forwards each client's clipboard update to all the other clients. In normal mode it additionally applies the update to the server machine's own clipboard (and shares the server's own clipboard changes with the clients); with `--relay-only` the server's clipboard is never touched.
+
 **Relay-Only Mode** (for headless servers):
 
 If you need to run the server on a machine without a graphical interface or clipboard access (such as cloud servers or Docker containers), you can use the `--relay-only` flag. In this mode, the server only relays clipboard data between clients without attempting to access the local clipboard:
